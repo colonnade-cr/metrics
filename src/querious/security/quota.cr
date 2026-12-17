@@ -1,3 +1,4 @@
+require "json"
 require "set"
 require "querious-engine"
 
@@ -38,14 +39,16 @@ module Querious
 
     # Per-tenant resource quota limits. Zero (`0`) means unlimited for that dimension.
     struct QuotaConfig
-      getter ingest_bytes_per_sec : Int64
-      getter ingest_bytes_burst : Int64
-      getter ingest_events_per_sec : Int64
-      getter ingest_events_burst : Int64
-      getter max_active_series : Int64
-      getter max_concurrent_queries : Int32
-      getter max_query_memory_bytes : Int64
-      getter max_query_scan_bytes : Int64
+      include JSON::Serializable
+
+      getter ingest_bytes_per_sec : Int64 = 0_i64
+      getter ingest_bytes_burst : Int64 = 0_i64
+      getter ingest_events_per_sec : Int64 = 0_i64
+      getter ingest_events_burst : Int64 = 0_i64
+      getter max_active_series : Int64 = 0_i64
+      getter max_concurrent_queries : Int32 = 0
+      getter max_query_memory_bytes : Int64 = 0_i64
+      getter max_query_scan_bytes : Int64 = 0_i64
 
       def initialize(
         @ingest_bytes_per_sec : Int64 = 0_i64,
@@ -60,7 +63,14 @@ module Querious
         @ingest_bytes_burst = ingest_bytes_burst > 0_i64 ? ingest_bytes_burst : @ingest_bytes_per_sec
         @ingest_events_burst = ingest_events_burst > 0_i64 ? ingest_events_burst : @ingest_events_per_sec
       end
+
+      def after_initialize : Nil
+        @ingest_bytes_burst = @ingest_bytes_per_sec if @ingest_bytes_burst <= 0_i64
+        @ingest_events_burst = @ingest_events_per_sec if @ingest_events_burst <= 0_i64
+      end
     end
+
+    alias TenantQuota = QuotaConfig
 
     # Token-bucket rate limiter with monotonic refill and Retry-After estimation.
     class TokenBucket
@@ -208,6 +218,25 @@ module Querious
           @tenant_configs[tenant_id] = config
           if st = @states[tenant_id]?
             st.reconfigure(config, @cluster_node_count.get)
+          end
+        end
+      end
+
+      def remove_tenant_quota(tenant_id : String) : Nil
+        @mutex.synchronize do
+          @tenant_configs.delete(tenant_id)
+          if st = @states[tenant_id]?
+            st.reconfigure(@default_config, @cluster_node_count.get)
+          end
+        end
+      end
+
+      def replace_tenant_quotas(configs : Hash(String, QuotaConfig)) : Nil
+        @mutex.synchronize do
+          @tenant_configs = configs.dup
+          nodes = @cluster_node_count.get
+          @states.each do |tid, st|
+            st.reconfigure(@tenant_configs[tid]? || @default_config, nodes)
           end
         end
       end

@@ -2,9 +2,13 @@ require "querious-engine"
 require "./querious/metrics/execution_metrics"
 require "./querious/metrics/system_catalog"
 require "./querious/security/tenant_context"
+require "./querious/security/jwks"
 require "./querious/security/auth_provider"
 require "./querious/security/quota"
 require "./querious/security/usage_meter"
+require "./querious/security/audit_log"
+require "./querious/security/control_plane"
+require "./querious/observability/structured_logger"
 require "./querious/rules/rules_engine"
 
 module Querious
