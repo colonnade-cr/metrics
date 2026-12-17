@@ -112,6 +112,9 @@ module Querious
         raise ArgumentError.new("RecordingRule name cannot be empty") if @name.strip.empty?
         raise ArgumentError.new("RecordingRule sql cannot be empty") if @sql.strip.empty?
         raise ArgumentError.new("RecordingRule target_table cannot be empty") if @target_table.strip.empty?
+        if RulesEngine::PROTECTED_SIGNAL_TABLES.includes?(@target_table.strip.downcase)
+          raise ArgumentError.new("RecordingRule target_table '#{@target_table}' cannot overwrite core signal table")
+        end
       end
     end
 
@@ -186,6 +189,7 @@ module Querious
       getter ends_at : Time
       getter created_by : String
       getter comment : String
+      getter tenant_id : String
 
       def initialize(
         @id : String,
@@ -194,6 +198,7 @@ module Querious
         @ends_at : Time,
         @created_by : String = "",
         @comment : String = "",
+        @tenant_id : String = "default",
       )
       end
 
@@ -555,19 +560,21 @@ module Querious
     #   state machine (`for_duration`), fingerprint deduplication, active `Silence`
     #   suppression, and dispatch to `AlertSink`s (HTTP Webhook, Slack, in-process `on_finding`)
     class RulesEngine
+      PROTECTED_SIGNAL_TABLES = Set{"spans", "logs", "metrics", "datapoints", "series", "resources", "scopes"}
+
       getter session : Session
       getter pool : Columnar::MemoryPool
 
       @mutex = Mutex.new
-      @recording_rules = {} of String => RecordingRule
-      @alert_rules = {} of String => AlertRule
-      @silences = {} of String => Silence
+      @recording_rules = {} of {String, String} => RecordingRule
+      @alert_rules = {} of {String, String} => AlertRule
+      @silences = {} of {String, String} => Silence
       @sinks = [] of AlertSink
       @alert_states = {} of String => AlertFinding
-      @rule_fingerprints = {} of String => Set(String)
-      @last_recording_eval = {} of String => Time
-      @last_alert_eval = {} of String => Time
-      @materialized_tables = {} of String => MaterializedTargetTable
+      @rule_fingerprints = {} of {String, String} => Set(String)
+      @last_recording_eval = {} of {String, String} => Time
+      @last_alert_eval = {} of {String, String} => Time
+      @materialized_tables = {} of {String, String} => MaterializedTargetTable
       @running = Atomic(Bool).new(false)
       @stop_channel : Channel(Nil)? = nil
 
@@ -597,58 +604,93 @@ module Querious
       end
 
       def add_recording_rule(rule : RecordingRule) : Nil
-        @mutex.synchronize { @recording_rules[rule.name] = rule }
+        if PROTECTED_SIGNAL_TABLES.includes?(rule.target_table.strip.downcase)
+          raise ArgumentError.new("RecordingRule target_table '#{rule.target_table}' cannot overwrite core signal table")
+        end
+        @mutex.synchronize { @recording_rules[{rule.tenant_id, rule.name}] = rule }
       end
 
-      def remove_recording_rule(name : String) : Bool
+      def remove_recording_rule(name : String, tenant_id : String = "default") : Bool
+        key = {tenant_id, name}
         @mutex.synchronize do
-          @last_recording_eval.delete(name)
-          !@recording_rules.delete(name).nil?
+          @last_recording_eval.delete(key)
+          !@recording_rules.delete(key).nil?
         end
       end
 
       def add_alert_rule(rule : AlertRule) : Nil
-        @mutex.synchronize { @alert_rules[rule.name] = rule }
+        @mutex.synchronize { @alert_rules[{rule.tenant_id, rule.name}] = rule }
       end
 
-      def remove_alert_rule(name : String) : Bool
+      def remove_alert_rule(name : String, tenant_id : String = "default") : Bool
+        key = {tenant_id, name}
         @mutex.synchronize do
-          @last_alert_eval.delete(name)
-          if fps = @rule_fingerprints.delete(name)
+          @last_alert_eval.delete(key)
+          if fps = @rule_fingerprints.delete(key)
             fps.each { |fp| @alert_states.delete(fp) }
           end
-          !@alert_rules.delete(name).nil?
+          !@alert_rules.delete(key).nil?
         end
       end
 
       def add_silence(silence : Silence) : Nil
-        @mutex.synchronize { @silences[silence.id] = silence }
+        @mutex.synchronize { @silences[{silence.tenant_id, silence.id}] = silence }
       end
 
-      def remove_silence(id : String) : Bool
-        @mutex.synchronize { !@silences.delete(id).nil? }
+      def remove_silence(id : String, tenant_id : String = "default") : Bool
+        @mutex.synchronize { !@silences.delete({tenant_id, id}).nil? }
       end
 
-      def silences : Array(Silence)
-        @mutex.synchronize { @silences.values }
-      end
-
-      def alert_rules : Array(AlertRule)
-        @mutex.synchronize { @alert_rules.values }
-      end
-
-      def recording_rules : Array(RecordingRule)
-        @mutex.synchronize { @recording_rules.values }
-      end
-
-      def active_alerts : Array(AlertFinding)
+      def silences(tenant_id : String? = nil) : Array(Silence)
         @mutex.synchronize do
-          @alert_states.values.select { |f| f.state.pending? || f.state.firing? }
+          if tid = tenant_id
+            @silences.values.select { |s| s.tenant_id == tid }
+          else
+            @silences.values
+          end
         end
       end
 
-      def all_alert_states : Array(AlertFinding)
-        @mutex.synchronize { @alert_states.values }
+      def alert_rules(tenant_id : String? = nil) : Array(AlertRule)
+        @mutex.synchronize do
+          if tid = tenant_id
+            @alert_rules.values.select { |r| r.tenant_id == tid }
+          else
+            @alert_rules.values
+          end
+        end
+      end
+
+      def recording_rules(tenant_id : String? = nil) : Array(RecordingRule)
+        @mutex.synchronize do
+          if tid = tenant_id
+            @recording_rules.values.select { |r| r.tenant_id == tid }
+          else
+            @recording_rules.values
+          end
+        end
+      end
+
+      def active_alerts(tenant_id : String? = nil) : Array(AlertFinding)
+        @mutex.synchronize do
+          @alert_states.values.select do |f|
+            (f.state.pending? || f.state.firing?) && (tenant_id.nil? || f.tenant_id == tenant_id)
+          end
+        end
+      end
+
+      def all_alert_states(tenant_id : String? = nil) : Array(AlertFinding)
+        @mutex.synchronize do
+          if tid = tenant_id
+            @alert_states.values.select { |f| f.tenant_id == tid }
+          else
+            @alert_states.values
+          end
+        end
+      end
+
+      def materialized_table(target_table : String, tenant_id : String = "default") : MaterializedTargetTable?
+        @mutex.synchronize { @materialized_tables[{tenant_id, target_table}]? }
       end
 
       def alert_state(fingerprint : String) : AlertFinding?
@@ -705,7 +747,7 @@ module Querious
         rec_rules = @mutex.synchronize do
           @recording_rules.values.select do |r|
             next false unless r.enabled?
-            last = @last_recording_eval[r.name]?
+            last = @last_recording_eval[{r.tenant_id, r.name}]?
             last.nil? || (at - last) >= r.interval
           end
         end
@@ -717,7 +759,7 @@ module Querious
         al_rules = @mutex.synchronize do
           @alert_rules.values.select do |r|
             next false unless r.enabled?
-            last = @last_alert_eval[r.name]?
+            last = @last_alert_eval[{r.tenant_id, r.name}]?
             last.nil? || (at - last) >= r.interval
           end
         end
@@ -739,20 +781,26 @@ module Querious
       # Evaluates a single `RecordingRule`, materializing and appending the SQL
       # result batches into `rule.target_table`. Returns the number of rows appended.
       def evaluate_recording_rule(rule : RecordingRule, at : Time = Time.utc) : Int64
+        if PROTECTED_SIGNAL_TABLES.includes?(rule.target_table.strip.downcase)
+          raise ArgumentError.new("RecordingRule target_table '#{rule.target_table}' cannot overwrite core signal table")
+        end
+
         batches = @session.collect(@session.sql(rule.sql))
-        @mutex.synchronize { @last_recording_eval[rule.name] = at }
+        @mutex.synchronize { @last_recording_eval[{rule.tenant_id, rule.name}] = at }
 
         if batches.empty?
           return 0_i64
         end
 
+        table_key = {rule.tenant_id, rule.target_table}
+        registered_name = rule.tenant_id == "default" ? rule.target_table : "#{rule.tenant_id}__#{rule.target_table}"
         schema = batches[0].schema
         target = @mutex.synchronize do
-          existing = @materialized_tables[rule.target_table]?
+          existing = @materialized_tables[table_key]?
           unless existing
             existing = MaterializedTargetTable.new(schema)
-            @materialized_tables[rule.target_table] = existing
-            @session.register_table(rule.target_table, existing)
+            @materialized_tables[table_key] = existing
+            @session.register_table(registered_name, existing)
           end
           existing
         end
@@ -768,7 +816,8 @@ module Querious
       # state for this rule.
       def evaluate_alert_rule(rule : AlertRule, at : Time = Time.utc) : Array(AlertFinding)
         rows = execute_sql_rows(rule.sql)
-        @mutex.synchronize { @last_alert_eval[rule.name] = at }
+        rule_key = {rule.tenant_id, rule.name}
+        @mutex.synchronize { @last_alert_eval[rule_key] = at }
 
         matched_rows = [] of {Hash(String, JSON::Any), Float64?}
         rows.each do |row|
@@ -808,12 +857,12 @@ module Querious
         rule_results = [] of AlertFinding
 
         @mutex.synchronize do
-          known_fps = @rule_fingerprints[rule.name] ||= Set(String).new
+          known_fps = @rule_fingerprints[rule_key] ||= Set(String).new
 
           # 1. Process currently triggered fingerprints
           triggered_entries.each do |fp, (labels, val, row_cnt)|
             known_fps.add(fp)
-            silenced = silenced_unlocked?(labels, at)
+            silenced = silenced_unlocked?(rule.tenant_id, labels, at)
             prev = @alert_states[fp]?
 
             finding = if prev.nil? || prev.state.inactive? || prev.state.resolved?
@@ -919,7 +968,7 @@ module Querious
             next unless prev
 
             if prev.state.firing?
-              silenced = silenced_unlocked?(prev.labels, at)
+              silenced = silenced_unlocked?(prev.tenant_id, prev.labels, at)
               resolved = AlertFinding.new(
                 fingerprint: fp,
                 rule_name: rule.name,
@@ -974,8 +1023,9 @@ module Querious
         digest.final.hexstring
       end
 
-      private def silenced_unlocked?(labels : Hash(String, String), at : Time) : Bool
+      private def silenced_unlocked?(tenant_id : String, labels : Hash(String, String), at : Time) : Bool
         @silences.each_value do |s|
+          next unless s.tenant_id == tenant_id
           return true if s.matches?(labels, at)
         end
         false

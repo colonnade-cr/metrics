@@ -154,9 +154,19 @@ module Querious
         end
       end
 
-      # Renders a structured JSON billing summary across all tenants.
-      def to_billing_json(generated_at : Time = Time.utc) : String
-        snaps = snapshots
+      # Backward-compatible overload accepting a positional `Time` timestamp.
+      def to_billing_json(at : Time) : String
+        to_billing_json(tenant_id: nil, generated_at: at)
+      end
+
+      # Renders a structured JSON billing summary across all tenants, or scoped
+      # strictly to `tenant_id` when specified.
+      def to_billing_json(tenant_id : String? = nil, generated_at : Time = Time.utc) : String
+        snaps = if tid = tenant_id
+                  [snapshot(tid)]
+                else
+                  snapshots
+                end
         total_ingested_bytes = 0_i64
         total_spans = 0_i64
         total_logs = 0_i64

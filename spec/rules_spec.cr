@@ -245,4 +245,131 @@ describe Querious::Rules do
       end
     end
   end
+
+  it "isolates alert rules, recording rules, silences, getters, and materialized tables per tenant and refuses core signal table names" do
+    with_checked_pool do |pool|
+      session, batch = make_service_metrics_session(pool, 0.25)
+      engine = Querious::Rules::RulesEngine.new(session, pool: pool)
+      notified = [] of Querious::Rules::AlertFinding
+      engine.on_finding { |f| notified << f }
+
+      begin
+        # 1. Core signal table names MUST be refused (case-insensitive)
+        ["spans", "logs", "metrics", "datapoints", "series", "resources", "scopes", "SPANS", "Logs"].each do |core_name|
+          expect_raises(ArgumentError, /core signal table/) do
+            Querious::Rules::RecordingRule.new(
+              name: "bad_rule_#{core_name}",
+              sql: "SELECT service, error_rate FROM service_health",
+              target_table: core_name,
+            )
+          end
+        end
+
+        # 2. Same rule name across tenants MUST NOT overwrite or delete each other!
+        alert_a = Querious::Rules::AlertRule.new(
+          name: "HighError",
+          sql: "SELECT service, error_rate FROM service_health",
+          condition: Querious::Rules::AlertCondition.threshold("error_rate", Querious::Rules::ComparisonOp::GreaterThan, 0.10),
+          for_duration: Time::Span.zero,
+          tenant_id: "tenant-a",
+          group_by_columns: ["service"],
+        )
+        alert_b = Querious::Rules::AlertRule.new(
+          name: "HighError",
+          sql: "SELECT service, error_rate FROM service_health",
+          condition: Querious::Rules::AlertCondition.threshold("error_rate", Querious::Rules::ComparisonOp::GreaterThan, 0.10),
+          for_duration: Time::Span.zero,
+          tenant_id: "tenant-b",
+          group_by_columns: ["service"],
+        )
+        alert_def = Querious::Rules::AlertRule.new(
+          name: "HighError",
+          sql: "SELECT service, error_rate FROM service_health",
+          condition: Querious::Rules::AlertCondition.threshold("error_rate", Querious::Rules::ComparisonOp::GreaterThan, 0.10),
+          for_duration: Time::Span.zero,
+          group_by_columns: ["service"],
+        )
+        engine.add_alert_rule(alert_a)
+        engine.add_alert_rule(alert_b)
+        engine.add_alert_rule(alert_def)
+
+        engine.alert_rules.size.should eq(3)
+        engine.alert_rules(tenant_id: "tenant-a").map(&.tenant_id).should eq(["tenant-a"])
+        engine.alert_rules(tenant_id: "tenant-b").map(&.tenant_id).should eq(["tenant-b"])
+
+        # Single-arg remove_alert_rule("HighError") removes ONLY default tenant's rule!
+        engine.remove_alert_rule("HighError").should be_true
+        engine.alert_rules.size.should eq(2)
+        engine.alert_rules(tenant_id: "tenant-a").size.should eq(1)
+        engine.alert_rules(tenant_id: "tenant-b").size.should eq(1)
+
+        # 3. Tenant A's Silence MUST NOT silence Tenant B's alerts!
+        t0 = Time.utc(2026, 6, 1, 12, 0, 0)
+        sil_a = Querious::Rules::Silence.new(
+          id: "sil-shared",
+          matchers: [Querious::Rules::LabelMatcher.new("service", "checkout")],
+          starts_at: t0 - 1.minute,
+          ends_at: t0 + 10.minutes,
+          tenant_id: "tenant-a",
+        )
+        engine.add_silence(sil_a)
+        engine.silences.size.should eq(1)
+        engine.silences(tenant_id: "tenant-a").size.should eq(1)
+        engine.silences(tenant_id: "tenant-b").should be_empty
+
+        res_a = engine.evaluate_alert_rule(alert_a, at: t0)
+        res_b = engine.evaluate_alert_rule(alert_b, at: t0)
+
+        res_a[0].silenced?.should be_true
+        res_b[0].silenced?.should be_false
+        notified.size.should eq(1)
+        notified[0].tenant_id.should eq("tenant-b")
+
+        # Tenant-filtered alert state getters
+        engine.all_alert_states.size.should eq(2)
+        engine.all_alert_states(tenant_id: "tenant-a").map(&.tenant_id).should eq(["tenant-a"])
+        engine.active_alerts(tenant_id: "tenant-b").map(&.tenant_id).should eq(["tenant-b"])
+
+        # Removing tenant-a rule does NOT affect tenant-b alert rule or state
+        engine.remove_alert_rule("HighError", tenant_id: "tenant-a").should be_true
+        engine.alert_rules(tenant_id: "tenant-a").should be_empty
+        engine.alert_rules(tenant_id: "tenant-b").size.should eq(1)
+        engine.active_alerts(tenant_id: "tenant-a").should be_empty
+        engine.active_alerts(tenant_id: "tenant-b").size.should eq(1)
+
+        # 4. Recording rules with same name & target_table across tenants are fully isolated!
+        rec_a = Querious::Rules::RecordingRule.new(
+          name: "err_rollup",
+          sql: "SELECT service, error_rate FROM service_health WHERE error_rate > 0.1",
+          target_table: "my_rollup",
+          tenant_id: "tenant-a",
+        )
+        rec_b = Querious::Rules::RecordingRule.new(
+          name: "err_rollup",
+          sql: "SELECT service, error_rate FROM service_health",
+          target_table: "my_rollup",
+          tenant_id: "tenant-b",
+        )
+        engine.add_recording_rule(rec_a)
+        engine.add_recording_rule(rec_b)
+        engine.recording_rules.size.should eq(2)
+        engine.recording_rules(tenant_id: "tenant-a").size.should eq(1)
+        engine.recording_rules(tenant_id: "tenant-b").size.should eq(1)
+
+        engine.evaluate_recording_rule(rec_a).should eq(1_i64)
+        engine.evaluate_recording_rule(rec_b).should eq(2_i64)
+
+        tbl_a = engine.materialized_table("my_rollup", tenant_id: "tenant-a").not_nil!
+        tbl_b = engine.materialized_table("my_rollup", tenant_id: "tenant-b").not_nil!
+        tbl_a.should_not eq(tbl_b)
+
+        engine.remove_recording_rule("err_rollup", tenant_id: "tenant-a").should be_true
+        engine.recording_rules(tenant_id: "tenant-a").should be_empty
+        engine.recording_rules(tenant_id: "tenant-b").size.should eq(1)
+      ensure
+        engine.close
+        batch.release
+      end
+    end
+  end
 end

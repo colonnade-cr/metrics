@@ -281,6 +281,31 @@ describe Querious::Security do
       billing["tenant_count"].as_i.should eq(1)
       billing["totals"]["ingested_bytes"].as_i64.should eq(1200_i64)
       billing["tenants"][0]["tenant_id"].as_s.should eq("acme")
+
+      # Multi-tenant scoped billing JSON emits ONLY the requested tenant!
+      meter.record_ingest("beta", bytes: 9999_i64, spans: 50_i64)
+      meter.record_query("beta", queried_bytes: 2048_i64)
+
+      all_billing = JSON.parse(meter.to_billing_json)
+      all_billing["tenant_count"].as_i.should eq(2)
+      all_billing["totals"]["ingested_bytes"].as_i64.should eq(11_199_i64)
+
+      acme_only = JSON.parse(meter.to_billing_json(tenant_id: "acme"))
+      acme_only["tenant_count"].as_i.should eq(1)
+      acme_only["totals"]["ingested_bytes"].as_i64.should eq(1200_i64)
+      acme_only["tenants"].as_a.size.should eq(1)
+      acme_only["tenants"][0]["tenant_id"].as_s.should eq("acme")
+
+      # Positional String tenant_id and positional Time backward-compat both work
+      beta_only = JSON.parse(meter.to_billing_json("beta"))
+      beta_only["tenant_count"].as_i.should eq(1)
+      beta_only["totals"]["ingested_bytes"].as_i64.should eq(9999_i64)
+      beta_only["tenants"][0]["tenant_id"].as_s.should eq("beta")
+
+      t_fixed = Time.utc(2026, 6, 1, 0, 0, 0)
+      at_billing = JSON.parse(meter.to_billing_json(t_fixed))
+      at_billing["generated_at"].as_s.should eq(t_fixed.to_rfc3339)
+      at_billing["tenant_count"].as_i.should eq(2)
     end
   end
 end
