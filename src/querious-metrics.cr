@@ -8,6 +8,7 @@ require "./querious/security/quota"
 require "./querious/security/usage_meter"
 require "./querious/security/audit_log"
 require "./querious/security/control_plane"
+require "./querious/security/reloadable_tls"
 require "./querious/observability/structured_logger"
 require "./querious/rules/rules_engine"
 

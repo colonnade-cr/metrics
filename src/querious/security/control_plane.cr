@@ -14,17 +14,47 @@ module Querious
     class ControlPlaneError < Querious::Error
     end
 
+    # Raised when optimistic CAS commit retries are exhausted due to sustained
+    # concurrent modifications to the underlying control-plane backend.
+    class CasConflictError < ControlPlaneError
+    end
+
     # Persistence abstraction for dynamic multi-tenant control-plane state.
     # Implementations may store state in memory, local files, or shared object storage.
     abstract class ControlPlaneBackend
       abstract def read_state : Bytes?
       abstract def write_state(data : Bytes) : Nil
+
+      # Optional versioned read for optimistic CAS concurrency.
+      # Default wraps `read_state` at version `0` so custom backends stay 100% backward-compatible.
+      def read_state_versioned : {Int64, Bytes}?
+        if data = read_state
+          {0_i64, data}
+        else
+          nil
+        end
+      end
+
+      # Optional atomic Compare-And-Swap write for optimistic concurrency.
+      # Returns `true` if the backend was at `expected_version` and atomically advanced
+      # to `new_version`, or `false` on version mismatch.
+      # Default falls back to unversioned `write_state` and returns `true`.
+      def write_state_cas(expected_version : Int64, new_version : Int64, data : Bytes) : Bool
+        write_state(data)
+        true
+      end
     end
 
-    # Thread-safe in-memory control-plane backend (default for tests and single-node setups).
+    # Thread-safe in-memory control-plane backend with atomic versioned CAS
+    # (default for tests and single-node setups).
     class MemoryControlPlaneBackend < ControlPlaneBackend
       @mutex = Mutex.new
       @state : Bytes? = nil
+      @version : Int64 = 0_i64
+
+      def version : Int64
+        @mutex.synchronize { @version }
+      end
 
       def read_state : Bytes?
         @mutex.synchronize { @state.try(&.dup) }
@@ -32,11 +62,35 @@ module Querious
 
       def write_state(data : Bytes) : Nil
         copy = data.dup
-        @mutex.synchronize { @state = copy }
+        @mutex.synchronize do
+          @state = copy
+          @version += 1_i64
+        end
+      end
+
+      def read_state_versioned : {Int64, Bytes}?
+        @mutex.synchronize do
+          if st = @state
+            {@version, st.dup}
+          else
+            nil
+          end
+        end
+      end
+
+      def write_state_cas(expected_version : Int64, new_version : Int64, data : Bytes) : Bool
+        copy = data.dup
+        @mutex.synchronize do
+          return false if @version != expected_version
+          @state = copy
+          @version = new_version
+          true
+        end
       end
     end
 
-    # Crash-safe file-backed control-plane backend using temp-file + fsync + atomic rename.
+    # Crash-safe file-backed control-plane backend using temp-file + fsync + atomic rename
+    # and flock-serialized version sidecar for atomic optimistic CAS across fibers and processes.
     class FileControlPlaneBackend < ControlPlaneBackend
       getter path : String
 
@@ -46,29 +100,86 @@ module Querious
       end
 
       def read_state : Bytes?
+        read_state_versioned.try(&.[1])
+      end
+
+      def read_state_versioned : {Int64, Bytes}?
         @mutex.synchronize do
           return nil unless File.exists?(@path)
-          File.read(@path).to_slice
+          with_file_lock(exclusive: false) do
+            return nil unless File.exists?(@path)
+            ver = read_version_unlocked
+            bytes = File.read(@path).to_slice
+            {ver, bytes}
+          end
         end
       end
 
       def write_state(data : Bytes) : Nil
         @mutex.synchronize do
-          dir = File.dirname(@path)
-          FileUtils.mkdir_p(dir) unless dir.empty? || dir == "."
-
-          tmp_path = "#{@path}.tmp.#{Process.pid}.#{Random::Secure.hex(6)}"
-          begin
-            File.open(tmp_path, "wb") do |file|
-              file.write(data)
-              file.flush
-              file.fsync
-            end
-            File.rename(tmp_path, @path)
-          rescue ex
-            File.delete?(tmp_path)
-            raise ex
+          with_file_lock(exclusive: true) do
+            next_ver = read_version_unlocked + 1_i64
+            atomic_write_file(@path, data)
+            atomic_write_file(version_path, next_ver.to_s.to_slice)
           end
+        end
+      end
+
+      def write_state_cas(expected_version : Int64, new_version : Int64, data : Bytes) : Bool
+        @mutex.synchronize do
+          with_file_lock(exclusive: true) do
+            current_ver = File.exists?(@path) ? read_version_unlocked : 0_i64
+            return false if current_ver != expected_version
+            atomic_write_file(@path, data)
+            atomic_write_file(version_path, new_version.to_s.to_slice)
+            true
+          end
+        end
+      end
+
+      private def version_path : String
+        "#{@path}.version"
+      end
+
+      private def lock_path : String
+        "#{@path}.lock"
+      end
+
+      private def read_version_unlocked : Int64
+        if File.exists?(version_path)
+          File.read(version_path).strip.to_i64? || 0_i64
+        else
+          0_i64
+        end
+      end
+
+      private def with_file_lock(exclusive : Bool, &)
+        dir = File.dirname(@path)
+        FileUtils.mkdir_p(dir) unless dir.empty? || dir == "."
+        File.open(lock_path, "a+") do |lf|
+          if exclusive
+            lf.flock_exclusive { yield }
+          else
+            lf.flock_shared { yield }
+          end
+        end
+      end
+
+      private def atomic_write_file(target_path : String, data : Bytes) : Nil
+        dir = File.dirname(target_path)
+        FileUtils.mkdir_p(dir) unless dir.empty? || dir == "."
+
+        tmp_path = "#{target_path}.tmp.#{Process.pid}.#{Random::Secure.hex(6)}"
+        begin
+          File.open(tmp_path, "wb") do |file|
+            file.write(data)
+            file.flush
+            file.fsync
+          end
+          File.rename(tmp_path, target_path)
+        rescue ex
+          File.delete?(tmp_path)
+          raise ex
         end
       end
     end
@@ -196,7 +307,7 @@ module Querious
     private struct ControlPlaneState
       include JSON::Serializable
 
-      getter version : Int32 = 1
+      getter version : Int64 = 0_i64
       @[JSON::Field(converter: Querious::Security::AuditTimestampConverter)]
       getter updated_at : Time
       getter tenants : Hash(String, TenantRecord)
@@ -206,7 +317,7 @@ module Querious
         @tenants : Hash(String, TenantRecord),
         @api_keys : Hash(String, ManagedApiKey),
         @updated_at : Time = Time.utc,
-        @version : Int32 = 1,
+        @version : Int64 = 0_i64,
       )
       end
     end
@@ -215,25 +326,38 @@ module Querious
     # and quota overrides, and hashed API key lifecycles (create, rotate with optional
     # grace period, revoke). Automatically syncs active keys into `AuthProvider` and
     # quota overrides into `QuotaEnforcer`, and records all mutations in `AuditLog`.
+    #
+    # All mutating operations execute inside a retryable optimistic CAS commit loop
+    # so concurrent admin changes across multiple cluster nodes merge cleanly with
+    # zero lost updates.
     class ControlPlaneStore
-      SECRET_PREFIX = "sqk_"
+      SECRET_PREFIX           = "sqk_"
+      DEFAULT_MAX_CAS_RETRIES = 8
 
       getter backend : ControlPlaneBackend
       getter auth_provider : AuthProvider?
       getter quota_enforcer : QuotaEnforcer?
       getter audit_log : AuditLog?
+      getter max_cas_retries : Int32
 
       @mutex = Mutex.new
       @tenants = {} of String => TenantRecord
       @api_keys = {} of String => ManagedApiKey
+      @version : Int64 = 0_i64
 
       def initialize(
         @backend : ControlPlaneBackend = MemoryControlPlaneBackend.new,
         @auth_provider : AuthProvider? = nil,
         @quota_enforcer : QuotaEnforcer? = nil,
         @audit_log : AuditLog? = nil,
+        @max_cas_retries : Int32 = DEFAULT_MAX_CAS_RETRIES,
       )
         reload!
+      end
+
+      # Current committed optimistic CAS version observed by this store.
+      def version : Int64
+        @mutex.synchronize { @version }
       end
 
       # --- Tenant CRUD ---
@@ -264,13 +388,12 @@ module Querious
           updated_at: ts,
         )
 
-        @mutex.synchronize do
-          if @tenants.has_key?(tid)
+        commit_cas(ts) do |tenants, _keys|
+          if tenants.has_key?(tid)
             raise ControlPlaneError.new("Tenant #{tid.inspect} already exists")
           end
-          @tenants[tid] = rec
-          persist_unlocked!(ts)
-          sync_to_runtime_unlocked!(ts)
+          tenants[tid] = rec
+          {true, rec}
         end
 
         audit(
@@ -315,8 +438,8 @@ module Querious
         end
 
         ts = now.to_utc
-        updated = @mutex.synchronize do
-          existing = @tenants[tenant_id]?
+        updated = commit_cas(ts) do |tenants, _keys|
+          existing = tenants[tenant_id]?
           raise ControlPlaneError.new("Tenant #{tenant_id.inspect} not found") unless existing
 
           new_display = display_name ? display_name.strip : existing.display_name
@@ -349,10 +472,8 @@ module Querious
             created_at: existing.created_at,
             updated_at: ts,
           )
-          @tenants[tenant_id] = rec
-          persist_unlocked!(ts)
-          sync_to_runtime_unlocked!(ts)
-          rec
+          tenants[tenant_id] = rec
+          {true, rec}
         end
 
         audit(
@@ -376,12 +497,12 @@ module Querious
 
       def delete_tenant(tenant_id : String, actor : String = "system", now : Time = Time.utc) : Bool
         ts = now.to_utc
-        deleted = @mutex.synchronize do
-          return false unless @tenants.delete(tenant_id)
-          @api_keys.reject! { |_, k| k.tenant_id == tenant_id }
-          persist_unlocked!(ts)
-          sync_to_runtime_unlocked!(ts)
-          true
+        deleted = commit_cas(ts) do |tenants, keys|
+          unless tenants.delete(tenant_id)
+            next {false, false}
+          end
+          keys.reject! { |_, k| k.tenant_id == tenant_id }
+          {true, true}
         end
 
         if deleted
@@ -443,13 +564,12 @@ module Querious
           rotated_from: nil,
         )
 
-        @mutex.synchronize do
-          unless @tenants.has_key?(tenant_id)
+        commit_cas(ts) do |tenants, keys|
+          unless tenants.has_key?(tenant_id)
             raise ControlPlaneError.new("Tenant #{tenant_id.inspect} not found")
           end
-          @api_keys[key_id] = managed
-          persist_unlocked!(ts)
-          sync_to_runtime_unlocked!(ts)
+          keys[key_id] = managed
+          {true, managed}
         end
 
         audit(
@@ -481,12 +601,12 @@ module Querious
 
       def revoke_api_key(key_id : String, actor : String = "system", now : Time = Time.utc) : ManagedApiKey
         ts = now.to_utc
-        revoked = @mutex.synchronize do
-          existing = @api_keys[key_id]?
+        revoked = commit_cas(ts) do |_tenants, keys|
+          existing = keys[key_id]?
           raise ControlPlaneError.new("API key #{key_id.inspect} not found") unless existing
 
           if existing.revoked?
-            existing
+            {false, existing}
           else
             updated = ManagedApiKey.new(
               key_id: existing.key_id,
@@ -503,10 +623,8 @@ module Querious
               revoked_at: ts,
               rotated_from: existing.rotated_from,
             )
-            @api_keys[key_id] = updated
-            persist_unlocked!(ts)
-            sync_to_runtime_unlocked!(ts)
-            updated
+            keys[key_id] = updated
+            {true, updated}
           end
         end
 
@@ -535,8 +653,8 @@ module Querious
         key_prefix = raw_secret[0, 12]
         key_hash = AuthProvider.hash_api_key(raw_secret)
 
-        new_key = @mutex.synchronize do
-          existing = @api_keys[key_id]?
+        new_key = commit_cas(ts) do |_tenants, keys|
+          existing = keys[key_id]?
           raise ControlPlaneError.new("API key #{key_id.inspect} not found") unless existing
           raise ControlPlaneError.new("Cannot rotate revoked API key #{key_id.inspect}") if existing.revoked?
 
@@ -596,11 +714,9 @@ module Querious
             rotated_from: existing.key_id,
           )
 
-          @api_keys[key_id] = old_updated
-          @api_keys[new_key_id] = replacement
-          persist_unlocked!(ts)
-          sync_to_runtime_unlocked!(ts)
-          replacement
+          keys[key_id] = old_updated
+          keys[new_key_id] = replacement
+          {true, replacement}
         end
 
         details = {
@@ -631,30 +747,76 @@ module Querious
         end
       end
 
-      # Reloads the latest state snapshot from `@backend` and re-syncs into runtime
+      # Reloads the latest versioned state snapshot from `@backend` and re-syncs into runtime
       # `AuthProvider` and `QuotaEnforcer` so cluster nodes converge without restarts.
       def reload!(now : Time = Time.utc) : Nil
-        raw = @backend.read_state
+        versioned = @backend.read_state_versioned
         @mutex.synchronize do
-          if raw && !raw.empty?
-            parsed = ControlPlaneState.from_json(String.new(raw))
-            @tenants = parsed.tenants
-            @api_keys = parsed.api_keys
+          if versioned
+            ver, raw = versioned
+            if !raw.empty?
+              parsed = ControlPlaneState.from_json(String.new(raw))
+              @tenants = parsed.tenants
+              @api_keys = parsed.api_keys
+              @version = ver
+            else
+              @tenants.clear
+              @api_keys.clear
+              @version = ver
+            end
           else
             @tenants.clear
             @api_keys.clear
+            @version = 0_i64
           end
           sync_to_runtime_unlocked!(now.to_utc)
         end
       end
 
-      private def persist_unlocked!(ts : Time) : Nil
-        snapshot = ControlPlaneState.new(
-          tenants: @tenants,
-          api_keys: @api_keys,
-          updated_at: ts,
-        )
-        @backend.write_state(snapshot.to_json.to_slice)
+      # Runs `block` against a fresh copy of `@tenants` and `@api_keys`, serializes
+      # the next version, and commits via `@backend.write_state_cas`. On CAS conflict,
+      # reloads the latest state from `@backend`, backs off briefly with jitter, and
+      # re-applies `block` up to `@max_cas_retries` times.
+      private def commit_cas(ts : Time, &block : Hash(String, TenantRecord), Hash(String, ManagedApiKey) -> {Bool, T}) : T forall T
+        attempt = 0
+        loop do
+          draft_tenants, draft_keys, expected_ver = @mutex.synchronize do
+            {@tenants.dup, @api_keys.dup, @version}
+          end
+
+          mutated, result = yield draft_tenants, draft_keys
+          return result unless mutated
+
+          next_ver = expected_ver + 1_i64
+          snapshot = ControlPlaneState.new(
+            tenants: draft_tenants,
+            api_keys: draft_keys,
+            updated_at: ts,
+            version: next_ver,
+          )
+          payload = snapshot.to_json.to_slice
+
+          if @backend.write_state_cas(expected_ver, next_ver, payload)
+            @mutex.synchronize do
+              if next_ver > @version
+                @tenants = draft_tenants
+                @api_keys = draft_keys
+                @version = next_ver
+                sync_to_runtime_unlocked!(ts)
+              end
+            end
+            return result
+          end
+
+          if attempt >= @max_cas_retries
+            raise CasConflictError.new("ControlPlaneStore CAS conflict after #{@max_cas_retries} retries")
+          end
+
+          backoff_ms = Math.min(50, Random.rand(1..5) * (attempt + 1))
+          sleep(backoff_ms.milliseconds)
+          reload!(ts)
+          attempt += 1
+        end
       end
 
       private def sync_to_runtime_unlocked!(now : Time) : Nil
