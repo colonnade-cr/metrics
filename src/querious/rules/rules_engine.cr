@@ -421,8 +421,114 @@ module Querious
         filters : Array(LogicalExpr),
         fetch : Int64?,
       ) : ExecutionPlan
-        snapshot = @mutex.synchronize { @batches.dup }
-        Physical::MemorySourceExec.new(@schema, snapshot, projection, fetch)
+        snapshot = @mutex.synchronize { @batches.map(&.retain) }
+        RetainedSnapshotExec.new(@schema, snapshot, projection, fetch)
+      end
+
+      # ExecutionPlan wrapping a retained snapshot of `RecordBatch`es so concurrent
+      # eviction via `MaterializedTargetTable#append` cannot free buffers while a
+      # scan is in flight, and all retained snapshot batches are deterministically
+      # released when the stream finishes or closes.
+      private class RetainedSnapshotExec < ExecutionPlan
+        @inner : Physical::MemorySourceExec
+        @snapshot : Array(Columnar::RecordBatch)
+        @transferred = Atomic(Bool).new(false)
+
+        def initialize(
+          full_schema : Columnar::Schema,
+          @snapshot : Array(Columnar::RecordBatch),
+          projection : Array(Int32)?,
+          fetch : Int64?,
+        )
+          @inner = Physical::MemorySourceExec.new(full_schema, @snapshot, projection, fetch, partitions: 1)
+        end
+
+        def schema : Columnar::Schema
+          @inner.schema
+        end
+
+        def boundedness : Boundedness
+          @inner.boundedness
+        end
+
+        def output_partitioning : Partitioning
+          Partitioning::Unknown.new(1)
+        end
+
+        def statistics : TableStatistics?
+          @inner.statistics
+        end
+
+        def estimated_row_count : Int64?
+          @inner.estimated_row_count
+        end
+
+        def children : Array(ExecutionPlan)
+          [] of ExecutionPlan
+        end
+
+        def execute(partition : Int32, context : TaskContext) : RecordBatchStream
+          raise ArgumentError.new("RetainedSnapshotExec only has 1 partition, got #{partition}") unless partition == 0
+          owned_snapshot = if @transferred.swap(true)
+                             # Already transferred; defensively retain again if re-executed while alive
+                             @snapshot.map(&.retain)
+                           else
+                             @snapshot
+                           end
+          begin
+            inner_stream = @inner.execute(0, context)
+            RetainedSnapshotStream.new(inner_stream, owned_snapshot)
+          rescue ex
+            owned_snapshot.each(&.release)
+            raise ex
+          end
+        end
+
+        def describe(io : IO, indent : Int32 = 0) : Nil
+          @inner.describe(io, indent)
+        end
+
+        def finalize : Nil
+          unless @transferred.swap(true)
+            @snapshot.each(&.release)
+            @snapshot.clear
+          end
+        end
+      end
+
+      private class RetainedSnapshotStream < RecordBatchStream
+        @inner : RecordBatchStream
+        @snapshot : Array(Columnar::RecordBatch)
+        @closed = Atomic(Bool).new(false)
+
+        def initialize(@inner : RecordBatchStream, @snapshot : Array(Columnar::RecordBatch))
+        end
+
+        def schema : Columnar::Schema
+          @inner.schema
+        end
+
+        def next_message : StreamMessage
+          return EndOfStream.new if @closed.get
+          msg = @inner.next_message
+          if msg.is_a?(EndOfStream)
+            close
+          end
+          msg
+        rescue ex
+          close
+          raise ex
+        end
+
+        def close : Nil
+          return if @closed.swap(true)
+          begin
+            @inner.close
+          ensure
+            @snapshot.each(&.release)
+            @snapshot.clear
+          end
+        end
       end
 
       def clear : Nil

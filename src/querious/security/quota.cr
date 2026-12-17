@@ -137,35 +137,77 @@ module Querious
         property active_series : Set(UInt64)
         property active_queries : Int32
         property config : QuotaConfig
+        property effective_bytes_rate : Int64 = 0_i64
+        property effective_events_rate : Int64 = 0_i64
 
-        def initialize(@config : QuotaConfig)
-          @bytes_bucket = @config.ingest_bytes_per_sec > 0 ? TokenBucket.new(@config.ingest_bytes_per_sec, @config.ingest_bytes_burst) : nil
-          @events_bucket = @config.ingest_events_per_sec > 0 ? TokenBucket.new(@config.ingest_events_per_sec, @config.ingest_events_burst) : nil
+        def initialize(@config : QuotaConfig, cluster_node_count : Int32 = 1)
           @active_series = Set(UInt64).new
           @active_queries = 0
+          reconfigure(@config, cluster_node_count)
         end
 
-        def reconfigure(new_cfg : QuotaConfig) : Nil
+        def reconfigure(new_cfg : QuotaConfig, cluster_node_count : Int32 = 1) : Nil
           @config = new_cfg
-          @bytes_bucket = new_cfg.ingest_bytes_per_sec > 0 ? TokenBucket.new(new_cfg.ingest_bytes_per_sec, new_cfg.ingest_bytes_burst) : nil
-          @events_bucket = new_cfg.ingest_events_per_sec > 0 ? TokenBucket.new(new_cfg.ingest_events_per_sec, new_cfg.ingest_events_burst) : nil
+          @effective_bytes_rate = QuotaEnforcer.scale_limit(new_cfg.ingest_bytes_per_sec, cluster_node_count)
+          eff_bytes_burst = QuotaEnforcer.scale_limit(new_cfg.ingest_bytes_burst, cluster_node_count)
+          @effective_events_rate = QuotaEnforcer.scale_limit(new_cfg.ingest_events_per_sec, cluster_node_count)
+          eff_events_burst = QuotaEnforcer.scale_limit(new_cfg.ingest_events_burst, cluster_node_count)
+          @bytes_bucket = @effective_bytes_rate > 0 ? TokenBucket.new(@effective_bytes_rate, eff_bytes_burst) : nil
+          @events_bucket = @effective_events_rate > 0 ? TokenBucket.new(@effective_events_rate, eff_events_burst) : nil
         end
       end
 
       getter default_config : QuotaConfig
 
       @mutex = Mutex.new
+      @cluster_node_count = Atomic(Int32).new(1)
       @tenant_configs = {} of String => QuotaConfig
       @states = {} of String => TenantState
 
-      def initialize(@default_config : QuotaConfig = QuotaConfig.new)
+      def initialize(@default_config : QuotaConfig = QuotaConfig.new, cluster_node_count : Int32 = 1)
+        @cluster_node_count.set(Math.max(1, cluster_node_count))
+      end
+
+      # Scales a global quota limit across `nodes` active cluster nodes using
+      # integer ceiling division `ceil(limit / nodes)`. Zero/negative means unlimited.
+      protected def self.scale_limit(limit : Int64, nodes : Int32) : Int64
+        return 0_i64 if limit <= 0_i64
+        n = Math.max(1, nodes).to_i64
+        (limit + n - 1_i64) // n
+      end
+
+      protected def self.scale_limit(limit : Int32, nodes : Int32) : Int32
+        return 0 if limit <= 0
+        n = Math.max(1, nodes)
+        (limit + n - 1) // n
+      end
+
+      def cluster_node_count : Int32
+        @cluster_node_count.get
+      end
+
+      def cluster_node_count=(n : Int32) : Int32
+        set_cluster_node_count(n)
+      end
+
+      # Atomically updates the active cluster node count (>= 1) and rescales
+      # all active tenant rate-limit token buckets to `ceil(limit / n)`.
+      def set_cluster_node_count(n : Int32) : Int32
+        nodes = Math.max(1, n)
+        @mutex.synchronize do
+          prev = @cluster_node_count.swap(nodes)
+          if prev != nodes
+            @states.each_value { |st| st.reconfigure(st.config, nodes) }
+          end
+        end
+        nodes
       end
 
       def set_tenant_quota(tenant_id : String, config : QuotaConfig) : Nil
         @mutex.synchronize do
           @tenant_configs[tenant_id] = config
           if st = @states[tenant_id]?
-            st.reconfigure(config)
+            st.reconfigure(config, @cluster_node_count.get)
           end
         end
       end
@@ -195,9 +237,9 @@ module Querious
                 raise QuotaExceededError.new(
                   tenant_id: tenant_id,
                   resource: "ingest_events",
-                  message: "Tenant #{tenant_id} exceeded ingest events/sec quota (#{st.config.ingest_events_per_sec}/s)",
+                  message: "Tenant #{tenant_id} exceeded ingest events/sec quota (#{st.effective_events_rate}/s)",
                   retry_after_seconds: retry_after,
-                  limit: st.config.ingest_events_per_sec,
+                  limit: st.effective_events_rate,
                   current: events,
                 )
               end
@@ -208,9 +250,9 @@ module Querious
               raise QuotaExceededError.new(
                 tenant_id: tenant_id,
                 resource: "ingest_bytes",
-                message: "Tenant #{tenant_id} exceeded ingest bytes/sec quota (#{st.config.ingest_bytes_per_sec} B/s)",
+                message: "Tenant #{tenant_id} exceeded ingest bytes/sec quota (#{st.effective_bytes_rate} B/s)",
                 retry_after_seconds: retry_after,
-                limit: st.config.ingest_bytes_per_sec,
+                limit: st.effective_bytes_rate,
                 current: bytes,
               )
             end
@@ -222,9 +264,9 @@ module Querious
               raise QuotaExceededError.new(
                 tenant_id: tenant_id,
                 resource: "ingest_events",
-                message: "Tenant #{tenant_id} exceeded ingest events/sec quota (#{st.config.ingest_events_per_sec}/s)",
+                message: "Tenant #{tenant_id} exceeded ingest events/sec quota (#{st.effective_events_rate}/s)",
                 retry_after_seconds: retry_after,
-                limit: st.config.ingest_events_per_sec,
+                limit: st.effective_events_rate,
                 current: events,
               )
             end
@@ -265,7 +307,7 @@ module Querious
       def acquire_query_slot!(tenant_id : String) : QueryPermit
         @mutex.synchronize do
           st = state_for_unlocked(tenant_id)
-          cap = st.config.max_concurrent_queries
+          cap = QuotaEnforcer.scale_limit(st.config.max_concurrent_queries, @cluster_node_count.get)
           if cap > 0 && st.active_queries >= cap
             raise QuotaExceededError.new(
               tenant_id: tenant_id,
@@ -336,12 +378,21 @@ module Querious
         )
       end
 
+      def enforce_query_budgets!(
+        tenant_id : String,
+        memory_bytes : Int64 = 0_i64,
+        scan_bytes : Int64 = 0_i64,
+      ) : Nil
+        check_query_memory!(tenant_id, memory_bytes)
+        check_query_scan_bytes!(tenant_id, scan_bytes)
+      end
+
       def reset_tenant(tenant_id : String) : Nil
         @mutex.synchronize { @states.delete(tenant_id) }
       end
 
       private def state_for_unlocked(tenant_id : String) : TenantState
-        @states[tenant_id] ||= TenantState.new(@tenant_configs[tenant_id]? || @default_config)
+        @states[tenant_id] ||= TenantState.new(@tenant_configs[tenant_id]? || @default_config, @cluster_node_count.get)
       end
     end
   end

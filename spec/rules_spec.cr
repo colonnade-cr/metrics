@@ -159,4 +159,90 @@ describe Querious::Rules do
     end
     pool.used_bytes.should eq(0_i64)
   end
+
+  it "retains MaterializedTargetTable snapshots safely under concurrent append eviction with zero leaks" do
+    with_checked_pool do |pool|
+      schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
+        Querious::Columnar::Field.new("msg", Querious::Columnar::DataType.utf8_view, nullable: false),
+      ])
+
+      make_batch = ->(base : Int64) do
+        Querious::Columnar::RecordBatch.new(schema, [
+          Querious::Columnar::Int64Array.from_values([base, base + 1_i64], pool: pool),
+          Querious::Columnar::Utf8ViewArray.from_values(["payload-long-string-#{base}", "payload-long-string-#{base + 1}"], pool: pool),
+        ] of Querious::Columnar::ColumnArray)
+      end
+
+      table = Querious::Rules::MaterializedTargetTable.new(schema, max_batches: 2)
+      begin
+        # Seed 2 batches
+        table.append([make_batch.call(1_i64), make_batch.call(3_i64)])
+        table.batch_count.should eq(2)
+
+        # 1. Deterministic eviction while scan is in flight (between scan & execute, and during stream drain)
+        plan = table.scan(nil, [] of Querious::LogicalExpr, nil)
+
+        # Evict BOTH original batches from the table BEFORE executing the scan!
+        table.append([make_batch.call(100_i64), make_batch.call(200_i64), make_batch.call(300_i64)])
+        table.batch_count.should eq(2)
+
+        ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        stream = plan.execute(0, ctx)
+        seen_ids = [] of Int64
+        seen_msgs = [] of String
+        stream.each_batch do |b|
+          # Evict again while mid-stream!
+          table.append([make_batch.call(400_i64)])
+          ids = b["id"].as(Querious::Columnar::Int64Array)
+          msgs = b["msg"].as(Querious::Columnar::Utf8ViewArray)
+          b.row_count.times do |i|
+            seen_ids << ids[i].not_nil!
+            seen_msgs << msgs[i].not_nil!
+          end
+          b.release
+        end
+        seen_ids.should eq([1_i64, 2_i64, 3_i64, 4_i64])
+        seen_msgs[0].should eq("payload-long-string-1")
+        seen_msgs[3].should eq("payload-long-string-4")
+
+        # 2. Early stream close deterministically releases retained snapshot batches
+        early_plan = table.scan(nil, [] of Querious::LogicalExpr, nil)
+        early_stream = early_plan.execute(0, ctx)
+        first_msg = early_stream.next_message
+        first_msg.as(Querious::Columnar::RecordBatch).release
+        early_stream.close
+
+        # 3. Concurrent writers (constantly evicting) + concurrent readers (scanning)
+        done = Channel(Nil).new(6)
+        2.times do |w|
+          spawn do
+            20.times do |i|
+              table.append([make_batch.call((w * 1000 + i * 2).to_i64)])
+              Fiber.yield
+            end
+            done.send(nil)
+          end
+        end
+        4.times do
+          spawn do
+            20.times do
+              p = table.scan(nil, [] of Querious::LogicalExpr, nil)
+              s = p.execute(0, ctx)
+              s.each_batch do |b|
+                b["id"].as(Querious::Columnar::Int64Array).length.should eq(2)
+                b["msg"].as(Querious::Columnar::Utf8ViewArray)[0].not_nil!.starts_with?("payload-long-string-").should be_true
+                b.release
+              end
+              Fiber.yield
+            end
+            done.send(nil)
+          end
+        end
+        6.times { done.receive }
+      ensure
+        table.close
+      end
+    end
+  end
 end

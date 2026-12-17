@@ -188,6 +188,69 @@ describe Querious::Security do
       expect_raises(Querious::Security::QuotaExceededError) { enforcer.check_query_memory!("t1", 2048_i64) }
       enforcer.check_query_scan_bytes!("t1", 4096_i64)
       expect_raises(Querious::Security::QuotaExceededError) { enforcer.check_query_scan_bytes!("t1", 8192_i64) }
+
+      # Combined enforce_query_budgets! helper
+      enforcer.enforce_query_budgets!("t1", memory_bytes: 1024_i64, scan_bytes: 4096_i64)
+      mem_err = expect_raises(Querious::Security::QuotaExceededError) do
+        enforcer.enforce_query_budgets!("t1", memory_bytes: 2048_i64, scan_bytes: 100_i64)
+      end
+      mem_err.resource.should eq("query_memory")
+      scan_err = expect_raises(Querious::Security::QuotaExceededError) do
+        enforcer.enforce_query_budgets!("t1", memory_bytes: 100_i64, scan_bytes: 8192_i64)
+      end
+      scan_err.resource.should eq("query_scan_bytes")
+    end
+
+    it "scales global per-tenant rate and concurrency quotas by ceil(limit / cluster_node_count)" do
+      enforcer = Querious::Security::QuotaEnforcer.new(
+        Querious::Security::QuotaConfig.new(
+          ingest_bytes_per_sec: 1000_i64,
+          ingest_events_per_sec: 10_i64,
+          max_concurrent_queries: 5,
+        )
+      )
+      enforcer.cluster_node_count.should eq(1)
+
+      # Scale to 3 nodes: bytes=ceil(1000/3)=334, events=ceil(10/3)=4, queries=ceil(5/3)=2
+      enforcer.set_cluster_node_count(3).should eq(3)
+      enforcer.cluster_node_count.should eq(3)
+
+      t0 = Time.instant
+      enforcer.check_ingest!("t1", bytes: 334_i64, events: 4_i64, now: t0)
+      err_bytes = expect_raises(Querious::Security::QuotaExceededError) do
+        enforcer.check_ingest!("t1", bytes: 1_i64, events: 0_i64, now: t0)
+      end
+      err_bytes.resource.should eq("ingest_bytes")
+      err_bytes.limit.should eq(334_i64)
+
+      err_events = expect_raises(Querious::Security::QuotaExceededError) do
+        enforcer.check_ingest!("t1", bytes: 0_i64, events: 1_i64, now: t0)
+      end
+      err_events.resource.should eq("ingest_events")
+      err_events.limit.should eq(4_i64)
+
+      # Query concurrency cap scales to ceil(5/3) = 2
+      p1 = enforcer.acquire_query_slot!("t1")
+      p2 = enforcer.acquire_query_slot!("t1")
+      begin
+        q_err = expect_raises(Querious::Security::QuotaExceededError) do
+          enforcer.acquire_query_slot!("t1")
+        end
+        q_err.resource.should eq("query_concurrency")
+        q_err.limit.should eq(2_i64)
+      ensure
+        p1.release
+        p2.release
+      end
+
+      # Dynamic rescaling via cluster_node_count= reconfigures existing tenant buckets
+      enforcer.cluster_node_count = 1
+      enforcer.cluster_node_count.should eq(1)
+      enforcer.check_ingest!("t1", bytes: 1000_i64, events: 10_i64, now: t0)
+
+      # Values < 1 clamp safely to 1
+      enforcer.set_cluster_node_count(0).should eq(1)
+      enforcer.cluster_node_count.should eq(1)
     end
   end
 
