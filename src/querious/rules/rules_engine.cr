@@ -1,0 +1,957 @@
+require "digest/sha256"
+require "http/client"
+require "json"
+require "querious-engine"
+
+module Querious
+  module Rules
+    # State machine for continuous alerting rules:
+    # `Inactive -> Pending (waiting for `for_duration`) -> Firing -> Resolved`.
+    enum AlertState : UInt8
+      Inactive
+      Pending
+      Firing
+      Resolved
+    end
+
+    # Numeric comparison operators for `AlertCondition`.
+    enum ComparisonOp : UInt8
+      GreaterThan
+      GreaterOrEqual
+      LessThan
+      LessOrEqual
+      Equal
+      NotEqual
+
+      def compare(lhs : Float64, rhs : Float64) : Bool
+        case self
+        when GreaterThan    then lhs > rhs
+        when GreaterOrEqual then lhs >= rhs
+        when LessThan       then lhs < rhs
+        when LessOrEqual    then lhs <= rhs
+        when Equal          then lhs == rhs
+        when NotEqual       then lhs != rhs
+        else                     false
+        end
+      end
+    end
+
+    # Defines how SQL query results trigger an `AlertRule`:
+    # - Row-count threshold (`min_rows`: triggers when matching row count >= `min_rows`)
+    # - Column threshold (`value_column`, `op`, `threshold`: triggers for each row
+    #   whose numeric value satisfies `value <op> threshold`)
+    # Both can be combined: if `value_column` is set, rows are first filtered by the
+    # threshold; if `min_rows` is also set, the filtered row count must be >= `min_rows`.
+    struct AlertCondition
+      getter value_column : String?
+      getter op : ComparisonOp
+      getter threshold : Float64
+      getter min_rows : Int64?
+
+      def initialize(
+        @value_column : String? = nil,
+        @op : ComparisonOp = ComparisonOp::GreaterThan,
+        @threshold : Float64 = 0.0,
+        @min_rows : Int64? = nil,
+      )
+      end
+
+      def self.row_count(min_rows : Int64 = 1_i64) : AlertCondition
+        new(value_column: nil, min_rows: min_rows)
+      end
+
+      def self.threshold(
+        column : String,
+        op : ComparisonOp = ComparisonOp::GreaterThan,
+        value : Float64 = 0.0,
+      ) : AlertCondition
+        new(value_column: column, op: op, threshold: value)
+      end
+
+      def matches_row?(row : Hash(String, JSON::Any)) : {Bool, Float64?}
+        if col = @value_column
+          val = extract_numeric(row[col]?)
+          return {false, nil} unless val
+          {@op.compare(val, @threshold), val}
+        else
+          {true, nil}
+        end
+      end
+
+      private def extract_numeric(any : JSON::Any?) : Float64?
+        return nil unless any
+        case raw = any.raw
+        when Float64 then raw
+        when Int64   then raw.to_f64
+        when String  then raw.to_f64?
+        else              nil
+        end
+      end
+    end
+
+    # Continuous recording rule: evaluates `sql` every `interval` and appends
+    # materialized result batches into `target_table` on the session.
+    struct RecordingRule
+      getter name : String
+      getter sql : String
+      getter target_table : String
+      getter interval : Time::Span
+      getter tenant_id : String
+      getter labels : Hash(String, String)
+      getter? enabled : Bool
+
+      def initialize(
+        @name : String,
+        @sql : String,
+        @target_table : String,
+        @interval : Time::Span = 1.minute,
+        @tenant_id : String = "default",
+        @labels : Hash(String, String) = {} of String => String,
+        @enabled : Bool = true,
+      )
+        raise ArgumentError.new("RecordingRule name cannot be empty") if @name.strip.empty?
+        raise ArgumentError.new("RecordingRule sql cannot be empty") if @sql.strip.empty?
+        raise ArgumentError.new("RecordingRule target_table cannot be empty") if @target_table.strip.empty?
+      end
+    end
+
+    # Continuous alerting rule evaluated on `interval` with `for_duration`
+    # hysteresis (`Pending -> Firing -> Resolved`) and fingerprint deduplication.
+    struct AlertRule
+      getter name : String
+      getter sql : String
+      getter interval : Time::Span
+      getter condition : AlertCondition
+      getter for_duration : Time::Span
+      getter severity : String
+      getter labels : Hash(String, String)
+      getter annotations : Hash(String, String)
+      getter tenant_id : String
+      getter group_by_columns : Array(String)
+      getter? enabled : Bool
+
+      def initialize(
+        @name : String,
+        @sql : String,
+        @condition : AlertCondition = AlertCondition.row_count(1_i64),
+        @interval : Time::Span = 1.minute,
+        @for_duration : Time::Span = Time::Span.zero,
+        @severity : String = "warning",
+        @labels : Hash(String, String) = {} of String => String,
+        @annotations : Hash(String, String) = {} of String => String,
+        @tenant_id : String = "default",
+        @group_by_columns : Array(String) = [] of String,
+        @enabled : Bool = true,
+      )
+        raise ArgumentError.new("AlertRule name cannot be empty") if @name.strip.empty?
+        raise ArgumentError.new("AlertRule sql cannot be empty") if @sql.strip.empty?
+      end
+    end
+
+    # Single label matcher used by `Silence` rules (`=`, `!=`, `=~`, `!~`).
+    struct LabelMatcher
+      getter name : String
+      getter value : String
+      getter? is_regex : Bool
+      getter? is_equal : Bool
+
+      @regex : Regex?
+
+      def initialize(
+        @name : String,
+        @value : String,
+        @is_regex : Bool = false,
+        @is_equal : Bool = true,
+      )
+        @regex = @is_regex ? Regex.new(@value) : nil
+      end
+
+      def matches?(labels : Hash(String, String)) : Bool
+        actual = labels[@name]? || ""
+        matched = if re = @regex
+                    re.matches?(actual)
+                  else
+                    actual == @value
+                  end
+        @is_equal ? matched : !matched
+      end
+    end
+
+    # Time-bounded silence suppressing alert notifications whose labels satisfy
+    # all `matchers` during `[starts_at, ends_at]`.
+    struct Silence
+      getter id : String
+      getter matchers : Array(LabelMatcher)
+      getter starts_at : Time
+      getter ends_at : Time
+      getter created_by : String
+      getter comment : String
+
+      def initialize(
+        @id : String,
+        @matchers : Array(LabelMatcher),
+        @starts_at : Time,
+        @ends_at : Time,
+        @created_by : String = "",
+        @comment : String = "",
+      )
+      end
+
+      def active?(at : Time = Time.utc) : Bool
+        at >= @starts_at && at <= @ends_at
+      end
+
+      def matches?(labels : Hash(String, String), at : Time = Time.utc) : Bool
+        return false unless active?(at)
+        return false if @matchers.empty?
+        @matchers.all?(&.matches?(labels))
+      end
+    end
+
+    # Concrete alert instance identified by a deterministic `fingerprint`.
+    struct AlertFinding
+      getter fingerprint : String
+      getter rule_name : String
+      getter tenant_id : String
+      getter state : AlertState
+      getter severity : String
+      getter labels : Hash(String, String)
+      getter annotations : Hash(String, String)
+      getter value : Float64?
+      getter row_count : Int64
+      getter starts_at : Time
+      getter ends_at : Time?
+      getter updated_at : Time
+      getter? silenced : Bool
+
+      def initialize(
+        @fingerprint : String,
+        @rule_name : String,
+        @tenant_id : String,
+        @state : AlertState,
+        @severity : String,
+        @labels : Hash(String, String),
+        @annotations : Hash(String, String),
+        @value : Float64?,
+        @row_count : Int64,
+        @starts_at : Time,
+        @updated_at : Time,
+        @ends_at : Time? = nil,
+        @silenced : Bool = false,
+      )
+      end
+
+      def to_json(json : JSON::Builder) : Nil
+        json.object do
+          json.field "fingerprint", @fingerprint
+          json.field "rule_name", @rule_name
+          json.field "tenant_id", @tenant_id
+          json.field "state", @state.to_s.downcase
+          json.field "severity", @severity
+          json.field "labels", @labels
+          json.field "annotations", @annotations
+          json.field "value", @value
+          json.field "row_count", @row_count
+          json.field "starts_at", @starts_at.to_rfc3339
+          json.field "ends_at", @ends_at.try(&.to_rfc3339)
+          json.field "updated_at", @updated_at.to_rfc3339
+          json.field "silenced", @silenced
+        end
+      end
+
+      # Formats the finding as a Slack-compatible Incoming Webhook JSON payload.
+      def to_slack_json : String
+        color = case @state
+                when AlertState::Resolved then "good"
+                else
+                  case @severity.downcase
+                  when "critical", "fatal", "page" then "danger"
+                  when "warning", "warn"           then "warning"
+                  else                                  "#439FE0"
+                  end
+                end
+        summary = @annotations["summary"]? || @annotations["description"]? || "#{@rule_name} (#{@state.to_s.downcase})"
+        header = "[#{@state.to_s.upcase}][#{@severity.upcase}] #{@rule_name}"
+
+        JSON.build do |json|
+          json.object do
+            json.field "text", "#{header}: #{summary}"
+            json.field "attachments" do
+              json.array do
+                json.object do
+                  json.field "color", color
+                  json.field "title", header
+                  json.field "text", summary
+                  json.field "fields" do
+                    json.array do
+                      json.object do
+                        json.field "title", "Tenant"
+                        json.field "value", @tenant_id
+                        json.field "short", true
+                      end
+                      json.object do
+                        json.field "title", "Fingerprint"
+                        json.field "value", @fingerprint[0, Math.min(16, @fingerprint.size)]
+                        json.field "short", true
+                      end
+                      if v = @value
+                        json.object do
+                          json.field "title", "Value"
+                          json.field "value", v.to_s
+                          json.field "short", true
+                        end
+                      end
+                      @labels.keys.sort.each do |k|
+                        json.object do
+                          json.field "title", k
+                          json.field "value", @labels[k]
+                          json.field "short", true
+                        end
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+
+    # Abstract destination for fired and resolved `AlertFinding` notifications.
+    abstract class AlertSink
+      abstract def send(finding : AlertFinding) : Nil
+    end
+
+    # In-process callback sink so consumers (such as Sequins's Proactive Assistant)
+    # can subscribe directly to alert state transitions without network hops.
+    class CallbackAlertSink < AlertSink
+      @callback : Proc(AlertFinding, Nil)
+
+      def initialize(&block : AlertFinding -> Nil)
+        @callback = block
+      end
+
+      def send(finding : AlertFinding) : Nil
+        @callback.call(finding)
+      end
+    end
+
+    # HTTP Webhook / Slack-compatible JSON alert sink.
+    class WebhookAlertSink < AlertSink
+      getter url : String
+      getter format : Symbol
+      getter headers : HTTP::Headers
+      getter timeout : Time::Span
+
+      def initialize(
+        @url : String,
+        @format : Symbol = :webhook,
+        headers : Hash(String, String)? = nil,
+        @timeout : Time::Span = 10.seconds,
+      )
+        @headers = HTTP::Headers{"Content-Type" => "application/json"}
+        if hdrs = headers
+          hdrs.each { |k, v| @headers[k] = v }
+        end
+      end
+
+      def send(finding : AlertFinding) : Nil
+        payload = @format == :slack ? finding.to_slack_json : finding.to_json
+        uri = URI.parse(@url)
+        client = HTTP::Client.new(uri)
+        client.connect_timeout = @timeout
+        client.read_timeout = @timeout
+        begin
+          path = uri.request_target
+          response = client.post(path, headers: @headers, body: payload)
+          unless response.success?
+            raise Querious::Error.new("Alert webhook #{@url} failed with HTTP #{response.status_code}")
+          end
+        ensure
+          client.close
+        end
+      end
+    end
+
+    # Thread-safe appendable table holding materialized `RecordBatch`es produced
+    # by `RecordingRule` evaluations. Deterministically releases off-GC buffers on `#close`.
+    class MaterializedTargetTable
+      include TableProvider
+
+      getter schema : Columnar::Schema
+
+      @mutex = Mutex.new
+      @batches = [] of Columnar::RecordBatch
+      @max_batches : Int32
+
+      def initialize(@schema : Columnar::Schema, @max_batches : Int32 = 1024)
+      end
+
+      def boundedness : Boundedness
+        Boundedness::Bounded
+      end
+
+      # Appends `batches` (taking ownership of them) into this materialized table.
+      def append(batches : Array(Columnar::RecordBatch)) : Int64
+        rows = 0_i64
+        @mutex.synchronize do
+          batches.each do |batch|
+            if batch.empty?
+              batch.release
+              next
+            end
+            rows += batch.row_count.to_i64
+            @batches << batch
+            while @batches.size > @max_batches
+              evicted = @batches.shift
+              evicted.release
+            end
+          end
+        end
+        rows
+      end
+
+      def batch_count : Int32
+        @mutex.synchronize { @batches.size }
+      end
+
+      def scan(
+        projection : Array(Int32)?,
+        filters : Array(LogicalExpr),
+        fetch : Int64?,
+      ) : ExecutionPlan
+        snapshot = @mutex.synchronize { @batches.dup }
+        Physical::MemorySourceExec.new(@schema, snapshot, projection, fetch)
+      end
+
+      def clear : Nil
+        @mutex.synchronize do
+          @batches.each(&.release)
+          @batches.clear
+        end
+      end
+
+      def close : Nil
+        clear
+      end
+
+      def release : Nil
+        clear
+      end
+    end
+
+    # Continuous Alerting & Recording Rules Engine executing against a `Querious::Session`.
+    #
+    # Supports:
+    # - `RecordingRule`: periodic SQL materialization into target tables
+    # - `AlertRule`: periodic SQL evaluation with `Pending -> Firing -> Resolved`
+    #   state machine (`for_duration`), fingerprint deduplication, active `Silence`
+    #   suppression, and dispatch to `AlertSink`s (HTTP Webhook, Slack, in-process `on_finding`)
+    class RulesEngine
+      getter session : Session
+      getter pool : Columnar::MemoryPool
+
+      @mutex = Mutex.new
+      @recording_rules = {} of String => RecordingRule
+      @alert_rules = {} of String => AlertRule
+      @silences = {} of String => Silence
+      @sinks = [] of AlertSink
+      @alert_states = {} of String => AlertFinding
+      @rule_fingerprints = {} of String => Set(String)
+      @last_recording_eval = {} of String => Time
+      @last_alert_eval = {} of String => Time
+      @materialized_tables = {} of String => MaterializedTargetTable
+      @running = Atomic(Bool).new(false)
+      @stop_channel : Channel(Nil)? = nil
+
+      @pool : Columnar::MemoryPool
+
+      def initialize(
+        @session : Session,
+        sinks : Array(AlertSink) = [] of AlertSink,
+        on_finding : Proc(AlertFinding, Nil)? = nil,
+        pool : Columnar::MemoryPool? = nil,
+      )
+        @pool = pool || @session.memory_pool
+        sinks.each { |s| @sinks << s }
+        if cb = on_finding
+          @sinks << CallbackAlertSink.new { |f| cb.call(f) }
+        end
+      end
+
+      def add_sink(sink : AlertSink) : Nil
+        @mutex.synchronize { @sinks << sink }
+      end
+
+      def on_finding(&block : AlertFinding -> Nil) : CallbackAlertSink
+        sink = CallbackAlertSink.new(&block)
+        add_sink(sink)
+        sink
+      end
+
+      def add_recording_rule(rule : RecordingRule) : Nil
+        @mutex.synchronize { @recording_rules[rule.name] = rule }
+      end
+
+      def remove_recording_rule(name : String) : Bool
+        @mutex.synchronize do
+          @last_recording_eval.delete(name)
+          !@recording_rules.delete(name).nil?
+        end
+      end
+
+      def add_alert_rule(rule : AlertRule) : Nil
+        @mutex.synchronize { @alert_rules[rule.name] = rule }
+      end
+
+      def remove_alert_rule(name : String) : Bool
+        @mutex.synchronize do
+          @last_alert_eval.delete(name)
+          if fps = @rule_fingerprints.delete(name)
+            fps.each { |fp| @alert_states.delete(fp) }
+          end
+          !@alert_rules.delete(name).nil?
+        end
+      end
+
+      def add_silence(silence : Silence) : Nil
+        @mutex.synchronize { @silences[silence.id] = silence }
+      end
+
+      def remove_silence(id : String) : Bool
+        @mutex.synchronize { !@silences.delete(id).nil? }
+      end
+
+      def silences : Array(Silence)
+        @mutex.synchronize { @silences.values }
+      end
+
+      def alert_rules : Array(AlertRule)
+        @mutex.synchronize { @alert_rules.values }
+      end
+
+      def recording_rules : Array(RecordingRule)
+        @mutex.synchronize { @recording_rules.values }
+      end
+
+      def active_alerts : Array(AlertFinding)
+        @mutex.synchronize do
+          @alert_states.values.select { |f| f.state.pending? || f.state.firing? }
+        end
+      end
+
+      def all_alert_states : Array(AlertFinding)
+        @mutex.synchronize { @alert_states.values }
+      end
+
+      def alert_state(fingerprint : String) : AlertFinding?
+        @mutex.synchronize { @alert_states[fingerprint]? }
+      end
+
+      def running? : Bool
+        @running.get
+      end
+
+      # Starts the background scheduler loop evaluating rules whenever their
+      # configured `interval` elapses.
+      def start(tick_interval : Time::Span = 1.second) : Nil
+        return if @running.swap(true)
+        stop_ch = Channel(Nil).new(1)
+        @stop_channel = stop_ch
+
+        spawn do
+          begin
+            while @running.get
+              evaluate_due(Time.utc)
+              select
+              when stop_ch.receive?
+                break
+              when timeout(tick_interval)
+              end
+            end
+          ensure
+            @running.set(false)
+          end
+        end
+      end
+
+      # Stops the background scheduler loop cleanly.
+      def stop : Nil
+        return unless @running.swap(false)
+        if ch = @stop_channel
+          @stop_channel = nil
+          ch.close
+        end
+      end
+
+      # Stops the scheduler and releases all off-GC batches owned by materialized target tables.
+      def close : Nil
+        stop
+        @mutex.synchronize do
+          @materialized_tables.each_value(&.close)
+          @materialized_tables.clear
+        end
+      end
+
+      # Evaluates every enabled rule whose `interval` has elapsed since its last run.
+      def evaluate_due(at : Time = Time.utc) : Nil
+        rec_rules = @mutex.synchronize do
+          @recording_rules.values.select do |r|
+            next false unless r.enabled?
+            last = @last_recording_eval[r.name]?
+            last.nil? || (at - last) >= r.interval
+          end
+        end
+
+        rec_rules.each do |rule|
+          evaluate_recording_rule(rule, at)
+        end
+
+        al_rules = @mutex.synchronize do
+          @alert_rules.values.select do |r|
+            next false unless r.enabled?
+            last = @last_alert_eval[r.name]?
+            last.nil? || (at - last) >= r.interval
+          end
+        end
+
+        al_rules.each do |rule|
+          evaluate_alert_rule(rule, at)
+        end
+      end
+
+      # Evaluates all enabled recording and alerting rules immediately.
+      def evaluate_all(at : Time = Time.utc) : Nil
+        rec_rules = @mutex.synchronize { @recording_rules.values.select(&.enabled?) }
+        rec_rules.each { |r| evaluate_recording_rule(r, at) }
+
+        al_rules = @mutex.synchronize { @alert_rules.values.select(&.enabled?) }
+        al_rules.each { |r| evaluate_alert_rule(r, at) }
+      end
+
+      # Evaluates a single `RecordingRule`, materializing and appending the SQL
+      # result batches into `rule.target_table`. Returns the number of rows appended.
+      def evaluate_recording_rule(rule : RecordingRule, at : Time = Time.utc) : Int64
+        batches = @session.collect(@session.sql(rule.sql))
+        @mutex.synchronize { @last_recording_eval[rule.name] = at }
+
+        if batches.empty?
+          return 0_i64
+        end
+
+        schema = batches[0].schema
+        target = @mutex.synchronize do
+          existing = @materialized_tables[rule.target_table]?
+          unless existing
+            existing = MaterializedTargetTable.new(schema)
+            @materialized_tables[rule.target_table] = existing
+            @session.register_table(rule.target_table, existing)
+          end
+          existing
+        end
+
+        target.append(batches)
+      end
+
+      # Evaluates a single `AlertRule` at timestamp `at`, updating the per-fingerprint
+      # `Pending -> Firing -> Resolved` state machine, applying active silences, and
+      # dispatching transition notifications to all registered `AlertSink`s.
+      #
+      # Returns all alert findings currently in `Pending`, `Firing`, or newly `Resolved`
+      # state for this rule.
+      def evaluate_alert_rule(rule : AlertRule, at : Time = Time.utc) : Array(AlertFinding)
+        rows = execute_sql_rows(rule.sql)
+        @mutex.synchronize { @last_alert_eval[rule.name] = at }
+
+        matched_rows = [] of {Hash(String, JSON::Any), Float64?}
+        rows.each do |row|
+          ok, val = rule.condition.matches_row?(row)
+          matched_rows << {row, val} if ok
+        end
+
+        min_rows = rule.condition.min_rows
+        triggered_entries = {} of String => {Hash(String, String), Float64?, Int64}
+
+        if min_rows && rule.condition.value_column.nil? && rule.group_by_columns.empty?
+          if matched_rows.size.to_i64 >= min_rows
+            labels = build_labels(rule, nil)
+            fp = compute_fingerprint(rule.tenant_id, rule.name, labels)
+            triggered_entries[fp] = {labels, matched_rows.size.to_f64, matched_rows.size.to_i64}
+          end
+        elsif !min_rows || matched_rows.size.to_i64 >= min_rows
+          if rule.group_by_columns.empty? && matched_rows.size > 1 && rule.condition.value_column.nil?
+            labels = build_labels(rule, nil)
+            fp = compute_fingerprint(rule.tenant_id, rule.name, labels)
+            triggered_entries[fp] = {labels, matched_rows.size.to_f64, matched_rows.size.to_i64}
+          else
+            matched_rows.each do |(row, val)|
+              labels = build_labels(rule, row)
+              fp = compute_fingerprint(rule.tenant_id, rule.name, labels)
+              if existing = triggered_entries[fp]?
+                # Deduplicate identical fingerprint within the same evaluation pass
+                triggered_entries[fp] = {labels, val || existing[1], existing[2] + 1_i64}
+              else
+                triggered_entries[fp] = {labels, val, 1_i64}
+              end
+            end
+          end
+        end
+
+        to_notify = [] of AlertFinding
+        rule_results = [] of AlertFinding
+
+        @mutex.synchronize do
+          known_fps = @rule_fingerprints[rule.name] ||= Set(String).new
+
+          # 1. Process currently triggered fingerprints
+          triggered_entries.each do |fp, (labels, val, row_cnt)|
+            known_fps.add(fp)
+            silenced = silenced_unlocked?(labels, at)
+            prev = @alert_states[fp]?
+
+            finding = if prev.nil? || prev.state.inactive? || prev.state.resolved?
+                        if rule.for_duration <= Time::Span.zero
+                          f = AlertFinding.new(
+                            fingerprint: fp,
+                            rule_name: rule.name,
+                            tenant_id: rule.tenant_id,
+                            state: AlertState::Firing,
+                            severity: rule.severity,
+                            labels: labels,
+                            annotations: rule.annotations.dup,
+                            value: val,
+                            row_count: row_cnt,
+                            starts_at: at,
+                            updated_at: at,
+                            ends_at: nil,
+                            silenced: silenced,
+                          )
+                          to_notify << f unless silenced
+                          f
+                        else
+                          AlertFinding.new(
+                            fingerprint: fp,
+                            rule_name: rule.name,
+                            tenant_id: rule.tenant_id,
+                            state: AlertState::Pending,
+                            severity: rule.severity,
+                            labels: labels,
+                            annotations: rule.annotations.dup,
+                            value: val,
+                            row_count: row_cnt,
+                            starts_at: at,
+                            updated_at: at,
+                            ends_at: nil,
+                            silenced: silenced,
+                          )
+                        end
+                      elsif prev.state.pending?
+                        if (at - prev.starts_at) >= rule.for_duration
+                          f = AlertFinding.new(
+                            fingerprint: fp,
+                            rule_name: rule.name,
+                            tenant_id: rule.tenant_id,
+                            state: AlertState::Firing,
+                            severity: rule.severity,
+                            labels: labels,
+                            annotations: rule.annotations.dup,
+                            value: val,
+                            row_count: row_cnt,
+                            starts_at: prev.starts_at,
+                            updated_at: at,
+                            ends_at: nil,
+                            silenced: silenced,
+                          )
+                          to_notify << f unless silenced
+                          f
+                        else
+                          AlertFinding.new(
+                            fingerprint: fp,
+                            rule_name: rule.name,
+                            tenant_id: rule.tenant_id,
+                            state: AlertState::Pending,
+                            severity: rule.severity,
+                            labels: labels,
+                            annotations: rule.annotations.dup,
+                            value: val,
+                            row_count: row_cnt,
+                            starts_at: prev.starts_at,
+                            updated_at: at,
+                            ends_at: nil,
+                            silenced: silenced,
+                          )
+                        end
+                      else
+                        # Already Firing: deduplicated (do NOT re-notify on every tick)
+                        AlertFinding.new(
+                          fingerprint: fp,
+                          rule_name: rule.name,
+                          tenant_id: rule.tenant_id,
+                          state: AlertState::Firing,
+                          severity: rule.severity,
+                          labels: labels,
+                          annotations: rule.annotations.dup,
+                          value: val,
+                          row_count: row_cnt,
+                          starts_at: prev.starts_at,
+                          updated_at: at,
+                          ends_at: nil,
+                          silenced: silenced,
+                        )
+                      end
+
+            @alert_states[fp] = finding
+            rule_results << finding
+          end
+
+          # 2. Resolve any previously active fingerprints that are no longer triggered
+          resolved_fps = [] of String
+          known_fps.each do |fp|
+            next if triggered_entries.has_key?(fp)
+            prev = @alert_states[fp]?
+            next unless prev
+
+            if prev.state.firing?
+              silenced = silenced_unlocked?(prev.labels, at)
+              resolved = AlertFinding.new(
+                fingerprint: fp,
+                rule_name: rule.name,
+                tenant_id: rule.tenant_id,
+                state: AlertState::Resolved,
+                severity: rule.severity,
+                labels: prev.labels.dup,
+                annotations: rule.annotations.dup,
+                value: nil,
+                row_count: 0_i64,
+                starts_at: prev.starts_at,
+                updated_at: at,
+                ends_at: at,
+                silenced: silenced,
+              )
+              @alert_states[fp] = resolved
+              to_notify << resolved unless silenced
+              rule_results << resolved
+              resolved_fps << fp
+            elsif prev.state.pending?
+              # Pending cleared before `for_duration` elapsed -> silently return to Inactive
+              @alert_states.delete(fp)
+              resolved_fps << fp
+            end
+          end
+
+          resolved_fps.each { |fp| known_fps.delete(fp) }
+        end
+
+        sinks = @mutex.synchronize { @sinks.dup }
+        to_notify.each do |finding|
+          sinks.each do |sink|
+            sink.send(finding)
+          end
+        end
+
+        rule_results
+      end
+
+      # Computes a deterministic SHA-256 fingerprint for deduplication across evaluations.
+      def compute_fingerprint(tenant_id : String, rule_name : String, labels : Hash(String, String)) : String
+        digest = Digest::SHA256.new
+        digest.update(tenant_id)
+        digest.update("\0")
+        digest.update(rule_name)
+        labels.keys.sort.each do |k|
+          digest.update("\0")
+          digest.update(k)
+          digest.update("=")
+          digest.update(labels[k])
+        end
+        digest.final.hexstring
+      end
+
+      private def silenced_unlocked?(labels : Hash(String, String), at : Time) : Bool
+        @silences.each_value do |s|
+          return true if s.matches?(labels, at)
+        end
+        false
+      end
+
+      private def build_labels(rule : AlertRule, row : Hash(String, JSON::Any)?) : Hash(String, String)
+        labels = rule.labels.dup
+        labels["alertname"] ||= rule.name
+        labels["severity"] ||= rule.severity
+        labels["tenant_id"] ||= rule.tenant_id
+        if r = row
+          rule.group_by_columns.each do |col|
+            if v = r[col]?
+              labels[col] = json_any_to_string(v)
+            end
+          end
+        end
+        labels
+      end
+
+      private def execute_sql_rows(sql : String) : Array(Hash(String, JSON::Any))
+        batches = @session.collect(@session.sql(sql))
+        rows = [] of Hash(String, JSON::Any)
+        begin
+          batches.each do |batch|
+            schema = batch.schema
+            each_logical_row(batch) do |r|
+              row = {} of String => JSON::Any
+              schema.fields.each_with_index do |field, c_idx|
+                row[field.name] = read_cell(batch[c_idx], r)
+              end
+              rows << row
+            end
+          end
+        ensure
+          batches.each(&.release)
+        end
+        rows
+      end
+
+      private def each_logical_row(batch : Columnar::RecordBatch, & : Int32 ->) : Nil
+        if sel = batch.selection
+          sel_ptr = sel.indices_ptr
+          sel.length.times { |k| yield sel_ptr[k].to_i32 }
+        else
+          batch.physical_row_count.times { |r| yield r }
+        end
+      end
+
+      private def read_cell(col : Columnar::ColumnArray, r : Int32) : JSON::Any
+        return JSON::Any.new(nil) if col.null?(r)
+        case col
+        when Columnar::Int8Array    then JSON::Any.new(col.raw_value(r).to_i64)
+        when Columnar::Int16Array   then JSON::Any.new(col.raw_value(r).to_i64)
+        when Columnar::Int32Array   then JSON::Any.new(col.raw_value(r).to_i64)
+        when Columnar::Int64Array   then JSON::Any.new(col.raw_value(r))
+        when Columnar::UInt8Array   then JSON::Any.new(col.raw_value(r).to_i64)
+        when Columnar::UInt16Array  then JSON::Any.new(col.raw_value(r).to_i64)
+        when Columnar::UInt32Array  then JSON::Any.new(col.raw_value(r).to_i64)
+        when Columnar::UInt64Array  then JSON::Any.new(col.raw_value(r).to_i64)
+        when Columnar::Float32Array then JSON::Any.new(col.raw_value(r).to_f64)
+        when Columnar::Float64Array then JSON::Any.new(col.raw_value(r))
+        when Columnar::BooleanArray then JSON::Any.new(col.raw_value(r))
+        when Columnar::Utf8ViewArray
+          JSON::Any.new(String.new(col.raw_bytes(r)))
+        when Columnar::ConstantArray
+          read_cell(col.value, 0)
+        else
+          JSON::Any.new(col.to_s)
+        end
+      end
+
+      private def json_any_to_string(any : JSON::Any) : String
+        case raw = any.raw
+        when String  then raw
+        when Nil     then ""
+        when Int64   then raw.to_s
+        when Float64 then raw.to_s
+        when Bool    then raw.to_s
+        else              any.to_json
+        end
+      end
+    end
+  end
+end

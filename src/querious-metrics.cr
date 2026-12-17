@@ -1,6 +1,11 @@
 require "querious-engine"
 require "./querious/metrics/execution_metrics"
 require "./querious/metrics/system_catalog"
+require "./querious/security/tenant_context"
+require "./querious/security/auth_provider"
+require "./querious/security/quota"
+require "./querious/security/usage_meter"
+require "./querious/rules/rules_engine"
 
 module Querious
   class Session

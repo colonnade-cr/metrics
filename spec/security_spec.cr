@@ -1,0 +1,223 @@
+require "./spec_helper"
+
+describe Querious::Security do
+  describe Querious::Security::TenantContext do
+    it "checks roles and admin privileges" do
+      ctx = Querious::Security::TenantContext.new(
+        tenant_id: "acme",
+        project_id: "prod",
+        principal: "svc-ingest",
+        roles: Set{Querious::Security::Role::Ingest},
+        scopes: Set{"otel:write"},
+      )
+      ctx.can_ingest?.should be_true
+      ctx.can_query?.should be_false
+      ctx.admin?.should be_false
+      ctx.has_scope?("otel:write").should be_true
+      ctx.has_scope?("sql:read").should be_false
+
+      admin = Querious::Security::TenantContext.new(
+        tenant_id: "root",
+        roles: Set{Querious::Security::Role::Admin},
+      )
+      admin.admin?.should be_true
+      admin.can_ingest?.should be_true
+      admin.can_query?.should be_true
+      admin.has_scope?("anything").should be_true
+    end
+  end
+
+  describe Querious::Security::AuthProvider do
+    it "authenticates scoped API keys with constant-time comparison and enforces RBAC" do
+      auth = Querious::Security::AuthProvider.new
+      auth.add_api_key("ingest-secret-1", "tenant-a", [Querious::Security::Role::Ingest], project_id: "p1")
+      auth.add_api_key("query-secret-2", "tenant-b", [Querious::Security::Role::Query])
+      auth.add_api_key("admin-secret-3", "platform", [Querious::Security::Role::Admin])
+
+      # Never trusts unauthenticated tenant headers
+      unauth_headers = HTTP::Headers{"X-Scope-OrgID" => "tenant-a", "X-Tenant-Id" => "tenant-a"}
+      expect_raises(Querious::Security::AuthenticationError) do
+        auth.authenticate_http(unauth_headers, Querious::Security::Role::Ingest)
+      end
+
+      # Valid ingest key via Authorization: Bearer
+      headers = HTTP::Headers{"Authorization" => "Bearer ingest-secret-1"}
+      ctx = auth.authenticate_http(headers, Querious::Security::Role::Ingest)
+      ctx.tenant_id.should eq("tenant-a")
+      ctx.project_id.should eq("p1")
+      ctx.can_ingest?.should be_true
+
+      # Wrong role -> AuthorizationError
+      expect_raises(Querious::Security::AuthorizationError) do
+        auth.authenticate_http(headers, Querious::Security::Role::Query)
+      end
+
+      # Non-admin key attempting X-Scope-OrgID spoofing -> AuthorizationError
+      spoof_headers = HTTP::Headers{
+        "X-API-Key"     => "ingest-secret-1",
+        "X-Scope-OrgID" => "tenant-b",
+      }
+      expect_raises(Querious::Security::AuthorizationError) do
+        auth.authenticate_http(spoof_headers, Querious::Security::Role::Ingest)
+      end
+
+      # Same tenant header matching key's own tenant is allowed
+      same_headers = HTTP::Headers{
+        "X-API-Key"   => "ingest-secret-1",
+        "X-Tenant-Id" => "tenant-a",
+      }
+      auth.authenticate_http(same_headers).tenant_id.should eq("tenant-a")
+
+      # Admin key CAN override tenant via X-Scope-OrgID
+      admin_headers = HTTP::Headers{
+        "Authorization" => "ApiKey admin-secret-3",
+        "X-Scope-OrgID" => "tenant-z",
+      }
+      admin_ctx = auth.authenticate_http(admin_headers, Querious::Security::Role::Query)
+      admin_ctx.tenant_id.should eq("tenant-z")
+      admin_ctx.admin?.should be_true
+    end
+
+    it "validates HS256 JWT signature, exp, nbf, iss, aud, tenant_id, and roles" do
+      secret = "super-secret-signing-key-256bit"
+      auth = Querious::Security::AuthProvider.new
+      auth.configure_jwt(secret, issuer: "https://auth.querious.dev", audience: "querious-api", leeway_seconds: 5_i64)
+
+      now = Time.utc(2026, 6, 1, 12, 0, 0)
+      valid_claims = {
+        "sub"        => JSON::Any.new("user-42"),
+        "iss"        => JSON::Any.new("https://auth.querious.dev"),
+        "aud"        => JSON::Any.new([JSON::Any.new("querious-api"), JSON::Any.new("other")]),
+        "iat"        => JSON::Any.new(now.to_unix - 10),
+        "nbf"        => JSON::Any.new(now.to_unix - 5),
+        "exp"        => JSON::Any.new(now.to_unix + 300),
+        "tenant_id"  => JSON::Any.new("acme-corp"),
+        "project_id" => JSON::Any.new("observability"),
+        "roles"      => JSON::Any.new([JSON::Any.new("ingest"), JSON::Any.new("query")]),
+        "scopes"     => JSON::Any.new("metrics:read traces:write"),
+      }
+      jwt = Querious::Security::AuthProvider.sign_jwt(valid_claims, secret)
+
+      ctx = auth.authenticate_http(HTTP::Headers{"Authorization" => "Bearer #{jwt}"}, Querious::Security::Role::Query, now: now)
+      ctx.tenant_id.should eq("acme-corp")
+      ctx.project_id.should eq("observability")
+      ctx.principal.should eq("user-42")
+      ctx.can_ingest?.should be_true
+      ctx.can_query?.should be_true
+      ctx.has_scope?("metrics:read").should be_true
+
+      # Tampered signature fails
+      bad_sig = jwt[0...-4] + "AAAA"
+      expect_raises(Querious::Security::AuthenticationError) do
+        auth.authenticate_jwt(bad_sig, now: now)
+      end
+
+      # Expired JWT fails
+      expired_claims = valid_claims.merge({"exp" => JSON::Any.new(now.to_unix - 100)})
+      expired_jwt = Querious::Security::AuthProvider.sign_jwt(expired_claims, secret)
+      expect_raises(Querious::Security::AuthenticationError, /expired/) do
+        auth.authenticate_jwt(expired_jwt, now: now)
+      end
+
+      # Not-yet-valid JWT (nbf in future) fails
+      future_claims = valid_claims.merge({"nbf" => JSON::Any.new(now.to_unix + 100)})
+      future_jwt = Querious::Security::AuthProvider.sign_jwt(future_claims, secret)
+      expect_raises(Querious::Security::AuthenticationError, /not yet valid/) do
+        auth.authenticate_jwt(future_jwt, now: now)
+      end
+
+      # Wrong issuer fails
+      wrong_iss = valid_claims.merge({"iss" => JSON::Any.new("https://evil.example")})
+      expect_raises(Querious::Security::AuthenticationError, /issuer/) do
+        auth.authenticate_jwt(Querious::Security::AuthProvider.sign_jwt(wrong_iss, secret), now: now)
+      end
+
+      # Wrong audience fails
+      wrong_aud = valid_claims.merge({"aud" => JSON::Any.new("wrong-aud")})
+      expect_raises(Querious::Security::AuthenticationError, /audience/) do
+        auth.authenticate_jwt(Querious::Security::AuthProvider.sign_jwt(wrong_aud, secret), now: now)
+      end
+    end
+  end
+
+  describe Querious::Security::QuotaEnforcer do
+    it "enforces ingest byte/event token buckets, active series cap, query concurrency, and memory/scan budgets" do
+      enforcer = Querious::Security::QuotaEnforcer.new(
+        Querious::Security::QuotaConfig.new(
+          ingest_bytes_per_sec: 1000_i64,
+          ingest_events_per_sec: 10_i64,
+          max_active_series: 2_i64,
+          max_concurrent_queries: 1,
+          max_query_memory_bytes: 1024_i64,
+          max_query_scan_bytes: 4096_i64,
+        )
+      )
+
+      t0 = Time.instant
+      enforcer.check_ingest!("t1", bytes: 600_i64, events: 5_i64, now: t0)
+      enforcer.check_ingest!("t1", bytes: 400_i64, events: 5_i64, now: t0)
+
+      # Exceeds bytes/events bucket
+      err = expect_raises(Querious::Security::QuotaExceededError) do
+        enforcer.check_ingest!("t1", bytes: 500_i64, events: 1_i64, now: t0)
+      end
+      err.http_status_code.should eq(429)
+      err.grpc_status_code.should eq(8)
+      err.retry_after_seconds.should be >= 1
+
+      # Active series cardinality cap
+      enforcer.check_series!("t1", 101_u64)
+      enforcer.check_series!("t1", 102_u64)
+      enforcer.check_series!("t1", 101_u64) # existing series allowed
+      enforcer.active_series_count("t1").should eq(2_i64)
+      expect_raises(Querious::Security::QuotaExceededError) do
+        enforcer.check_series!("t1", 103_u64)
+      end
+
+      # Query concurrency semaphore
+      enforcer.with_query_slot("t1") do
+        enforcer.active_queries("t1").should eq(1)
+        expect_raises(Querious::Security::QuotaExceededError) do
+          enforcer.acquire_query_slot!("t1")
+        end
+      end
+      enforcer.active_queries("t1").should eq(0)
+
+      # Memory & scan-byte budgets
+      enforcer.check_query_memory!("t1", 1024_i64)
+      expect_raises(Querious::Security::QuotaExceededError) { enforcer.check_query_memory!("t1", 2048_i64) }
+      enforcer.check_query_scan_bytes!("t1", 4096_i64)
+      expect_raises(Querious::Security::QuotaExceededError) { enforcer.check_query_scan_bytes!("t1", 8192_i64) }
+    end
+  end
+
+  describe Querious::Security::UsageMeter do
+    it "records per-tenant atomic counters and exports Prometheus and JSON billing summaries" do
+      meter = Querious::Security::UsageMeter.new
+      meter.record_ingest("acme", bytes: 1200_i64, spans: 10_i64, logs: 20_i64, datapoints: 30_i64, profiles: 2_i64)
+      meter.set_stored_cold_bytes("acme", 500_000_i64)
+      meter.record_query("acme", queried_bytes: 8192_i64)
+      meter.record_query("acme", queried_bytes: 4096_i64)
+
+      snap = meter.snapshot("acme")
+      snap.ingested_bytes.should eq(1200_i64)
+      snap.ingested_spans.should eq(10_i64)
+      snap.ingested_logs.should eq(20_i64)
+      snap.ingested_datapoints.should eq(30_i64)
+      snap.ingested_profiles.should eq(2_i64)
+      snap.stored_cold_bytes.should eq(500_000_i64)
+      snap.queried_bytes.should eq(12_288_i64)
+      snap.query_count.should eq(2_i64)
+
+      prom = meter.to_prometheus
+      prom.should contain(%(querious_tenant_ingested_bytes_total{tenant="acme"} 1200))
+      prom.should contain(%(querious_tenant_ingested_profiles_total{tenant="acme"} 2))
+      prom.should contain(%(querious_tenant_queries_total{tenant="acme"} 2))
+
+      billing = JSON.parse(meter.to_billing_json)
+      billing["tenant_count"].as_i.should eq(1)
+      billing["totals"]["ingested_bytes"].as_i64.should eq(1200_i64)
+      billing["tenants"][0]["tenant_id"].as_s.should eq("acme")
+    end
+  end
+end
