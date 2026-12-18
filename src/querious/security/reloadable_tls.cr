@@ -193,7 +193,12 @@ module Querious
         done_ch.try(&.receive?)
       end
 
-      private def build_context : OpenSSL::SSL::Context::Server
+      # Builds a fresh `OpenSSL::SSL::Context::Server` from the same `cert_path`,
+      # `key_path`, and `ca_path` using the specified `alpn_protocols` (e.g.
+      # `["http/1.1"]` for HTTP/1.1 listeners or `nil` for non-HTTP protocols
+      # like PostgreSQL wire) so multi-protocol daemons do not advertise `"h2"`
+      # on HTTP/1.1 sockets.
+      def build_context_for(alpn_protocols : Array(String)? = @alpn_protocols) : OpenSSL::SSL::Context::Server
         ctx = OpenSSL::SSL::Context::Server.new
         ctx.certificate_chain = @cert_path
         ctx.private_key = @key_path
@@ -204,13 +209,17 @@ module Querious
             ctx.ca_certificates = ca
           end
         end
-        if protos = @alpn_protocols
+        if protos = alpn_protocols
           clean = protos.reject(&.empty?)
           unless clean.empty?
             ctx.alpn_protocol = clean.first
           end
         end
         ctx
+      end
+
+      private def build_context : OpenSSL::SSL::Context::Server
+        build_context_for(@alpn_protocols)
       end
     end
 

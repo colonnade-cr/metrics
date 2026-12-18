@@ -283,5 +283,54 @@ describe "ControlPlaneStore Optimistic CAS & ReloadableTlsContext" do
         FileUtils.rm_rf(tmp_dir)
       end
     end
+
+    it "builds per-protocol ALPN TLS contexts via build_context_for without advertising h2 on HTTP/1.1" do
+      tmp_dir = File.tempname("querious-tls-alpn")
+      Dir.mkdir_p(tmp_dir)
+      begin
+        cert1, key1 = TlsSpecHelper.generate_self_signed_cert(tmp_dir, "alpn", "alpn.local")
+        rtls = Querious::Security::ReloadableTlsContext.new(
+          cert_path: cert1,
+          key_path: key1,
+          alpn_protocols: ["h2"],
+        )
+
+        http1_ctx = rtls.build_context_for(["http/1.1"])
+        tcp = TCPServer.new("127.0.0.1", 0)
+        port = tcp.local_address.port
+        tls_server = Querious::Security::ReloadableTlsServer.new(tcp, http1_ctx)
+        done = Channel(Nil).new(1)
+        spawn do
+          begin
+            if s = tls_server.accept?
+              s.close rescue nil
+            end
+          rescue
+          ensure
+            done.close
+          end
+        end
+
+        begin
+          cctx = OpenSSL::SSL::Context::Client.new
+          cctx.verify_mode = OpenSSL::SSL::VerifyMode::PEER
+          cctx.ca_certificates = cert1
+          cctx.alpn_protocol = "http/1.1"
+          sock = TCPSocket.new("127.0.0.1", port)
+          begin
+            ssl = OpenSSL::SSL::Socket::Client.new(sock, context: cctx, sync_close: true, hostname: "127.0.0.1")
+            ssl.alpn_protocol.should eq("http/1.1")
+            ssl.close rescue nil
+          ensure
+            sock.close rescue nil
+          end
+        ensure
+          tls_server.close rescue nil
+          done.receive?
+        end
+      ensure
+        FileUtils.rm_rf(tmp_dir)
+      end
+    end
   end
 end
