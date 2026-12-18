@@ -39,7 +39,7 @@ module Querious
         @roles : Set(Role) = Set(Role).new,
         @scopes : Set(String) = Set(String).new,
       )
-        raise ArgumentError.new("tenant_id cannot be empty") if @tenant_id.strip.empty?
+        raise ArgumentError.new("tenant_id cannot be empty") if @tenant_id.blank?
       end
 
       def admin? : Bool

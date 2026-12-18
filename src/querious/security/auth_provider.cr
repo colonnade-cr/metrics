@@ -1,3 +1,4 @@
+require "atomic"
 require "base64"
 require "crypto/subtle"
 require "digest/sha256"
@@ -5,6 +6,7 @@ require "http/headers"
 require "json"
 require "openssl/hmac"
 require "querious-engine"
+require "./fast_sha256"
 require "./tenant_context"
 require "./jwks"
 
@@ -138,13 +140,66 @@ module Querious
     #   unauthenticated tenant headers; cross-tenant overrides are permitted ONLY
     #   for authenticated `Role::Admin` or explicitly trusted keys.
     class AuthProvider
+      # Immutable box holding `JwtConfig` plus precomputed HMAC-SHA256 ipad/opad
+      # midstates for lock-free, zero-allocation HS256 JWT verification.
+      private class JwtConfigBox
+        getter config : JwtConfig
+        getter? has_secret : Bool
+        getter inner_ctx : LibCrypto::MetricsSHA256Ctx
+        getter outer_ctx : LibCrypto::MetricsSHA256Ctx
+
+        def initialize(@config : JwtConfig)
+          secret = @config.secret
+          @has_secret = !secret.empty?
+          inner = uninitialized LibCrypto::MetricsSHA256Ctx
+          outer = uninitialized LibCrypto::MetricsSHA256Ctx
+          if @has_secret
+            key_block = StaticArray(UInt8, 64).new(0_u8)
+            if secret.bytesize > 64
+              LibCrypto.metrics_sha256(secret.to_unsafe, secret.bytesize, key_block.to_unsafe)
+            else
+              key_block.to_unsafe.copy_from(secret.to_unsafe, secret.bytesize)
+            end
+            ipad = uninitialized UInt8[64]
+            opad = uninitialized UInt8[64]
+            64.times do |i|
+              b = key_block.to_unsafe[i]
+              ipad.to_unsafe[i] = b ^ 0x36_u8
+              opad.to_unsafe[i] = b ^ 0x5c_u8
+            end
+            LibCrypto.metrics_sha256_init(pointerof(inner))
+            LibCrypto.metrics_sha256_update(pointerof(inner), ipad.to_unsafe, 64)
+            LibCrypto.metrics_sha256_init(pointerof(outer))
+            LibCrypto.metrics_sha256_update(pointerof(outer), opad.to_unsafe, 64)
+          end
+          @inner_ctx = inner
+          @outer_ctx = outer
+        end
+      end
+
+      # Base64 / Base64URL decode lookup table (0..63 valid, 0xFF invalid).
+      private B64_DECODE_TABLE = begin
+        tbl = StaticArray(UInt8, 256).new(0xff_u8)
+        26.times { |i| tbl['A'.ord + i] = i.to_u8 }
+        26.times { |i| tbl['a'.ord + i] = (26 + i).to_u8 }
+        10.times { |i| tbl['0'.ord + i] = (52 + i).to_u8 }
+        tbl['+'.ord] = 62_u8
+        tbl['-'.ord] = 62_u8
+        tbl['/'.ord] = 63_u8
+        tbl['_'.ord] = 63_u8
+        tbl
+      end
+
       @mutex = Mutex.new
       @api_keys = [] of ApiKeyEntry
       @hashed_api_keys = [] of HashedApiKeyEntry
       @managed_api_keys = [] of HashedApiKeyEntry
       @jwt_config : JwtConfig? = nil
+      @jwt_config_box : Atomic(JwtConfigBox?)
 
       def initialize(@jwt_config : JwtConfig? = nil)
+        initial_box = @jwt_config.try { |c| JwtConfigBox.new(c) }
+        @jwt_config_box = Atomic(JwtConfigBox?).new(initial_box)
       end
 
       def self.hash_api_key(raw_key : String) : String
@@ -262,11 +317,15 @@ module Querious
           scopes_claim: scopes_claim,
           jwks_provider: jwks_provider,
         )
-        @mutex.synchronize { @jwt_config = cfg }
+        box = JwtConfigBox.new(cfg)
+        @mutex.synchronize do
+          @jwt_config = cfg
+          @jwt_config_box.set(box, :release)
+        end
       end
 
       def jwt_config : JwtConfig?
-        @mutex.synchronize { @jwt_config }
+        @jwt_config_box.get(:acquire).try(&.config)
       end
 
       # Signs an HS256 JWT payload with `secret`. Useful for tests and token issuance.
@@ -346,54 +405,888 @@ module Querious
         requested_tenant : String? = nil,
         now : Time = Time.utc,
       ) : TenantContext
-        cfg = @mutex.synchronize { @jwt_config }
-        raise AuthenticationError.new("JWT authentication is not configured") unless cfg
+        box = @jwt_config_box.get(:acquire)
+        raise AuthenticationError.new("JWT authentication is not configured") unless box
+        cfg = box.config
 
-        parts = token.split('.')
-        raise AuthenticationError.new("Malformed JWT") unless parts.size == 3
+        # Zero-allocation 3-part split: header.payload.signature
+        tok_ptr = token.to_unsafe
+        tok_len = token.bytesize
+        dot1 = -1
+        dot2 = -1
+        i = 0
+        while i < tok_len
+          if tok_ptr[i] == '.'.ord.to_u8
+            if dot1 < 0
+              dot1 = i
+            elsif dot2 < 0
+              dot2 = i
+            else
+              raise AuthenticationError.new("Malformed JWT")
+            end
+          end
+          i += 1
+        end
+        raise AuthenticationError.new("Malformed JWT") if dot1 < 0 || dot2 < 0
 
-        header_b64, payload_b64, sig_b64 = parts[0], parts[1], parts[2]
-        header_bytes = decode_base64url(header_b64)
-        payload_bytes = decode_base64url(payload_b64)
-        provided_sig = decode_base64url(sig_b64)
+        header_b64_len = dot1
+        payload_b64_start = dot1 + 1
+        payload_b64_len = dot2 - payload_b64_start
+        sig_b64_start = dot2 + 1
+        sig_b64_len = tok_len - sig_b64_start
 
+        # Decode header into stack buffer (heap fallback for oversized headers)
+        hdr_stack = uninitialized UInt8[256]
+        hdr_max = decoded_b64_max_size(header_b64_len)
+        header_slice = if hdr_max <= 256
+                         hdr_len = decode_base64url_into(tok_ptr, header_b64_len, hdr_stack.to_unsafe)
+                         Slice.new(hdr_stack.to_unsafe, hdr_len)
+                       else
+                         buf = Bytes.new(hdr_max)
+                         hdr_len = decode_base64url_into(tok_ptr, header_b64_len, buf.to_unsafe)
+                         buf[0, hdr_len]
+                       end
+
+        # Decode signature into stack buffer (HS256 is 32 bytes; ES256 is 64 bytes; RS256 is 256-512 bytes)
+        sig_stack = uninitialized UInt8[512]
+        sig_max = decoded_b64_max_size(sig_b64_len)
+        sig_slice = if sig_max <= 512
+                      sig_len = decode_base64url_into(tok_ptr + sig_b64_start, sig_b64_len, sig_stack.to_unsafe)
+                      Slice.new(sig_stack.to_unsafe, sig_len)
+                    else
+                      buf = Bytes.new(sig_max)
+                      sig_len = decode_base64url_into(tok_ptr + sig_b64_start, sig_b64_len, buf.to_unsafe)
+                      buf[0, sig_len]
+                    end
+
+        # Decode payload into stack buffer (heap fallback for large JWT payloads > 4 KiB)
+        pay_stack = uninitialized UInt8[4096]
+        pay_max = decoded_b64_max_size(payload_b64_len)
+        payload_slice = if pay_max <= 4096
+                          pay_len = decode_base64url_into(tok_ptr + payload_b64_start, payload_b64_len, pay_stack.to_unsafe)
+                          Slice.new(pay_stack.to_unsafe, pay_len)
+                        else
+                          buf = Bytes.new(pay_max)
+                          pay_len = decode_base64url_into(tok_ptr + payload_b64_start, payload_b64_len, buf.to_unsafe)
+                          buf[0, pay_len]
+                        end
+
+        # Extract `alg` and optional `kid` from header (fast zero-alloc path with JSON.parse fallback)
+        alg_kind, alg_str, kid = parse_jwt_header(header_slice)
+
+        case alg_kind
+        when 1 # HS256
+          unless box.has_secret?
+            raise AuthenticationError.new("Unsupported JWT algorithm: HS256 (shared secret not configured)")
+          end
+          unless sig_slice.size == 32
+            raise AuthenticationError.new("Invalid JWT signature")
+          end
+
+          inner_ctx = box.inner_ctx
+          LibCrypto.metrics_sha256_update(pointerof(inner_ctx), tok_ptr, dot2)
+          inner_hash = uninitialized UInt8[32]
+          LibCrypto.metrics_sha256_final(inner_hash.to_unsafe, pointerof(inner_ctx))
+
+          outer_ctx = box.outer_ctx
+          LibCrypto.metrics_sha256_update(pointerof(outer_ctx), inner_hash.to_unsafe, 32)
+          expected_sig = uninitialized UInt8[32]
+          LibCrypto.metrics_sha256_final(expected_sig.to_unsafe, pointerof(outer_ctx))
+
+          # Constant-time 32-byte signature check
+          diff = 0_u8
+          s_ptr = sig_slice.to_unsafe
+          e_ptr = expected_sig.to_unsafe
+          k = 0
+          while k < 32
+            diff |= s_ptr[k] ^ e_ptr[k]
+            k += 1
+          end
+          unless diff == 0_u8
+            raise AuthenticationError.new("Invalid JWT signature")
+          end
+        when 2, 3 # RS256, ES256
+          alg = alg_kind == 2 ? "RS256" : "ES256"
+          jwks = cfg.jwks_provider
+          unless jwks
+            raise AuthenticationError.new("Unsupported JWT algorithm: #{alg} (JWKS provider not configured)")
+          end
+          signing_input = token.byte_slice(0, dot2)
+          unless jwks.verify(alg, signing_input, sig_slice, kid: kid, now: now)
+            raise AuthenticationError.new("Invalid JWT signature")
+          end
+        else
+          raise AuthenticationError.new("Unsupported JWT algorithm: #{alg_str.inspect}")
+        end
+
+        # Fast streaming claims extraction & validation (falls back to JSON.parse for \uXXXX escapes)
+        if ctx = parse_and_validate_claims_fast(payload_slice, cfg, requested_tenant, now.to_unix)
+          return ctx
+        end
+
+        parse_and_validate_claims_fallback(payload_slice, cfg, requested_tenant, now.to_unix)
+      end
+
+      @[AlwaysInline]
+      private def decoded_b64_max_size(encoded_len : Int32) : Int32
+        ((encoded_len + 3) >> 2) * 3
+      end
+
+      # Fast zero-allocation Base64/Base64URL decoder supporting optional `=` padding.
+      # Raises `AuthenticationError` on invalid length or characters.
+      private def decode_base64url_into(src : Pointer(UInt8), len : Int32, dest : Pointer(UInt8)) : Int32
+        # Strip trailing '=' padding if present (at most 2)
+        while len > 0 && src[len - 1] == '='.ord.to_u8
+          len -= 1
+        end
+        rem = len & 3
+        raise AuthenticationError.new("Invalid Base64URL encoding in JWT") if rem == 1
+        return 0 if len == 0
+
+        tbl = B64_DECODE_TABLE.to_unsafe
+        full_end = len - rem
+        r = 0
+        w = 0
+        while r < full_end
+          c0 = tbl[src[r]]
+          c1 = tbl[src[r + 1]]
+          c2 = tbl[src[r + 2]]
+          c3 = tbl[src[r + 3]]
+          if (c0 | c1 | c2 | c3) == 0xff_u8
+            raise AuthenticationError.new("Invalid Base64URL encoding in JWT")
+          end
+          triple = (c0.to_u32 << 18) | (c1.to_u32 << 12) | (c2.to_u32 << 6) | c3.to_u32
+          dest[w] = ((triple >> 16) & 0xff_u32).to_u8
+          dest[w + 1] = ((triple >> 8) & 0xff_u32).to_u8
+          dest[w + 2] = (triple & 0xff_u32).to_u8
+          r += 4
+          w += 3
+        end
+
+        if rem == 2
+          c0 = tbl[src[r]]
+          c1 = tbl[src[r + 1]]
+          if (c0 | c1) == 0xff_u8
+            raise AuthenticationError.new("Invalid Base64URL encoding in JWT")
+          end
+          dest[w] = ((c0.to_u32 << 2) | (c1.to_u32 >> 4)).to_u8
+          w += 1
+        elsif rem == 3
+          c0 = tbl[src[r]]
+          c1 = tbl[src[r + 1]]
+          c2 = tbl[src[r + 2]]
+          if (c0 | c1 | c2) == 0xff_u8
+            raise AuthenticationError.new("Invalid Base64URL encoding in JWT")
+          end
+          dest[w] = ((c0.to_u32 << 2) | (c1.to_u32 >> 4)).to_u8
+          dest[w + 1] = (((c1.to_u32 & 0x0f_u32) << 4) | (c2.to_u32 >> 2)).to_u8
+          w += 2
+        end
+
+        w
+      end
+
+      @[AlwaysInline]
+      private def skip_json_ws(ptr : Pointer(UInt8), pos : Int32, len : Int32) : Int32
+        while pos < len
+          b = ptr[pos]
+          break unless b == ' '.ord.to_u8 || b == '\t'.ord.to_u8 || b == '\n'.ord.to_u8 || b == '\r'.ord.to_u8
+          pos += 1
+        end
+        pos
+      end
+
+      # Scans a plain JSON string token without escapes, returning {content_start, content_len, next_pos}.
+      # Returns nil if a backslash escape or syntax error is encountered (caller falls back to JSON.parse).
+      @[AlwaysInline]
+      private def scan_plain_json_string(ptr : Pointer(UInt8), pos : Int32, len : Int32) : {Int32, Int32, Int32}?
+        return nil unless pos < len && ptr[pos] == '"'.ord.to_u8
+        pos += 1
+        start = pos
+        while pos < len
+          b = ptr[pos]
+          if b == '"'.ord.to_u8
+            return {start, pos - start, pos + 1}
+          elsif b == '\\'.ord.to_u8 || b < 0x20_u8
+            return nil
+          end
+          pos += 1
+        end
+        nil
+      end
+
+      # Skips any valid JSON value without allocating; returns nil on malformed input or backslash escapes.
+      private def skip_json_value(ptr : Pointer(UInt8), pos : Int32, len : Int32) : Int32?
+        pos = skip_json_ws(ptr, pos, len)
+        return nil unless pos < len
+        case ptr[pos]
+        when '"'.ord.to_u8
+          pos += 1
+          while pos < len
+            b = ptr[pos]
+            if b == '"'.ord.to_u8
+              return pos + 1
+            elsif b == '\\'.ord.to_u8
+              pos += 2
+              return nil if pos > len
+            elsif b < 0x20_u8
+              return nil
+            else
+              pos += 1
+            end
+          end
+          nil
+        when '{'.ord.to_u8
+          pos = skip_json_ws(ptr, pos + 1, len)
+          return nil unless pos < len
+          return pos + 1 if ptr[pos] == '}'.ord.to_u8
+          loop do
+            s = scan_plain_json_string(ptr, pos, len) || return nil
+            pos = skip_json_ws(ptr, s[2], len)
+            return nil unless pos < len && ptr[pos] == ':'.ord.to_u8
+            pos = skip_json_value(ptr, pos + 1, len) || return nil
+            pos = skip_json_ws(ptr, pos, len)
+            return nil unless pos < len
+            if ptr[pos] == ','.ord.to_u8
+              pos = skip_json_ws(ptr, pos + 1, len)
+            elsif ptr[pos] == '}'.ord.to_u8
+              return pos + 1
+            else
+              return nil
+            end
+          end
+        when '['.ord.to_u8
+          pos = skip_json_ws(ptr, pos + 1, len)
+          return nil unless pos < len
+          return pos + 1 if ptr[pos] == ']'.ord.to_u8
+          loop do
+            pos = skip_json_value(ptr, pos, len) || return nil
+            pos = skip_json_ws(ptr, pos, len)
+            return nil unless pos < len
+            if ptr[pos] == ','.ord.to_u8
+              pos = skip_json_ws(ptr, pos + 1, len)
+            elsif ptr[pos] == ']'.ord.to_u8
+              return pos + 1
+            else
+              return nil
+            end
+          end
+        when 't'.ord.to_u8
+          return pos + 4 if pos + 4 <= len && Slice.new(ptr + pos, 4) == "true".to_slice
+          nil
+        when 'f'.ord.to_u8
+          return pos + 5 if pos + 5 <= len && Slice.new(ptr + pos, 5) == "false".to_slice
+          nil
+        when 'n'.ord.to_u8
+          return pos + 4 if pos + 4 <= len && Slice.new(ptr + pos, 4) == "null".to_slice
+          nil
+        else
+          # Number
+          start = pos
+          pos += 1 if ptr[pos] == '-'.ord.to_u8
+          return nil unless pos < len && ptr[pos] >= '0'.ord.to_u8 && ptr[pos] <= '9'.ord.to_u8
+          while pos < len && ptr[pos] >= '0'.ord.to_u8 && ptr[pos] <= '9'.ord.to_u8
+            pos += 1
+          end
+          if pos < len && ptr[pos] == '.'.ord.to_u8
+            pos += 1
+            return nil unless pos < len && ptr[pos] >= '0'.ord.to_u8 && ptr[pos] <= '9'.ord.to_u8
+            while pos < len && ptr[pos] >= '0'.ord.to_u8 && ptr[pos] <= '9'.ord.to_u8
+              pos += 1
+            end
+          end
+          if pos < len && (ptr[pos] == 'e'.ord.to_u8 || ptr[pos] == 'E'.ord.to_u8)
+            pos += 1
+            pos += 1 if pos < len && (ptr[pos] == '+'.ord.to_u8 || ptr[pos] == '-'.ord.to_u8)
+            return nil unless pos < len && ptr[pos] >= '0'.ord.to_u8 && ptr[pos] <= '9'.ord.to_u8
+            while pos < len && ptr[pos] >= '0'.ord.to_u8 && ptr[pos] <= '9'.ord.to_u8
+              pos += 1
+            end
+          end
+          pos > start ? pos : nil
+        end
+      end
+
+      @[AlwaysInline]
+      private def slice_eq_str?(ptr : Pointer(UInt8), start : Int32, len : Int32, expected : String) : Bool
+        len == expected.bytesize && Slice.new(ptr + start, len) == expected.to_slice
+      end
+
+      # Returns {alg_kind, alg_str, kid} where alg_kind: 1=HS256, 2=RS256, 3=ES256, 0=other/unsupported.
+      private def parse_jwt_header(header_slice : Bytes) : {Int32, String?, String?}
+        ptr = header_slice.to_unsafe
+        len = header_slice.size
+        pos = skip_json_ws(ptr, 0, len)
+        if pos < len && ptr[pos] == '{'.ord.to_u8
+          pos = skip_json_ws(ptr, pos + 1, len)
+          alg_kind = 0
+          alg_str : String? = nil
+          kid : String? = nil
+          ok = true
+
+          if pos < len && ptr[pos] == '}'.ord.to_u8
+            pos = skip_json_ws(ptr, pos + 1, len)
+            ok = (pos == len)
+          elsif pos < len && ptr[pos] == '"'.ord.to_u8
+            loop do
+              key = scan_plain_json_string(ptr, pos, len)
+              unless key
+                ok = false
+                break
+              end
+              k_start, k_len, pos = key
+              pos = skip_json_ws(ptr, pos, len)
+              unless pos < len && ptr[pos] == ':'.ord.to_u8
+                ok = false
+                break
+              end
+              pos = skip_json_ws(ptr, pos + 1, len)
+
+              if slice_eq_str?(ptr, k_start, k_len, "alg")
+                val = scan_plain_json_string(ptr, pos, len)
+                unless val
+                  ok = false
+                  break
+                end
+                v_start, v_len, pos = val
+                if slice_eq_str?(ptr, v_start, v_len, "HS256")
+                  alg_kind = 1
+                  alg_str = "HS256"
+                elsif slice_eq_str?(ptr, v_start, v_len, "RS256")
+                  alg_kind = 2
+                  alg_str = "RS256"
+                elsif slice_eq_str?(ptr, v_start, v_len, "ES256")
+                  alg_kind = 3
+                  alg_str = "ES256"
+                else
+                  alg_kind = 0
+                  alg_str = String.new(Slice.new(ptr + v_start, v_len))
+                end
+              elsif slice_eq_str?(ptr, k_start, k_len, "kid")
+                val = scan_plain_json_string(ptr, pos, len)
+                unless val
+                  ok = false
+                  break
+                end
+                v_start, v_len, pos = val
+                kid = String.new(Slice.new(ptr + v_start, v_len))
+              else
+                next_pos = skip_json_value(ptr, pos, len)
+                unless next_pos
+                  ok = false
+                  break
+                end
+                pos = next_pos
+              end
+
+              pos = skip_json_ws(ptr, pos, len)
+              unless pos < len
+                ok = false
+                break
+              end
+              if ptr[pos] == ','.ord.to_u8
+                pos = skip_json_ws(ptr, pos + 1, len)
+              elsif ptr[pos] == '}'.ord.to_u8
+                pos = skip_json_ws(ptr, pos + 1, len)
+                ok = (pos == len)
+                break
+              else
+                ok = false
+                break
+              end
+            end
+          else
+            ok = false
+          end
+
+          if ok
+            if alg_str.nil? || alg_str.downcase == "none"
+              return {0, alg_str, kid}
+            end
+            return {alg_kind, alg_str, kid}
+          end
+        end
+
+        # Fallback to full JSON.parse for escaped headers or error paths
         header = begin
-          JSON.parse(String.new(header_bytes)).as_h?
+          JSON.parse(String.new(header_slice)).as_h?
         rescue JSON::ParseException
           nil
         end
         raise AuthenticationError.new("Invalid JWT header") unless header
 
         alg = header["alg"]?.try(&.as_s?)
+        kid_val = header["kid"]?.try(&.as_s?)
         if alg.nil? || alg.downcase == "none"
-          raise AuthenticationError.new("Unsupported JWT algorithm: #{alg.inspect}")
+          return {0, alg, kid_val}
         end
+        kind = case alg
+               when "HS256" then 1
+               when "RS256" then 2
+               when "ES256" then 3
+               else              0
+               end
+        {kind, alg, kid_val}
+      end
 
-        signing_input = "#{header_b64}.#{payload_b64}"
+      @[AlwaysInline]
+      private def parse_json_int64_claim(ptr : Pointer(UInt8), pos : Int32, len : Int32) : {Int64, Int32}?
+        return nil unless pos < len
+        neg = false
+        if ptr[pos] == '-'.ord.to_u8
+          neg = true
+          pos += 1
+          return nil unless pos < len
+        end
+        d = ptr[pos]
+        return nil unless d >= '0'.ord.to_u8 && d <= '9'.ord.to_u8
+        if d == '0'.ord.to_u8 && pos + 1 < len && ptr[pos + 1] >= '0'.ord.to_u8 && ptr[pos + 1] <= '9'.ord.to_u8
+          return nil
+        end
+        val = 0_u64
+        digits = 0
+        while pos < len
+          c = ptr[pos]
+          break unless c >= '0'.ord.to_u8 && c <= '9'.ord.to_u8
+          return nil if digits >= 18
+          val = val * 10_u64 + (c - '0'.ord.to_u8).to_u64
+          pos += 1
+          digits += 1
+        end
+        # Float or scientific notation -> fallback to full parser
+        if pos < len && (ptr[pos] == '.'.ord.to_u8 || ptr[pos] == 'e'.ord.to_u8 || ptr[pos] == 'E'.ord.to_u8)
+          return nil
+        end
+        {neg ? -val.to_i64 : val.to_i64, pos}
+      end
 
-        case alg
-        when "HS256"
-          if cfg.secret.empty?
-            raise AuthenticationError.new("Unsupported JWT algorithm: HS256 (shared secret not configured)")
+      @[AlwaysInline]
+      private def slice_to_string_fast(ptr : Pointer(UInt8), start : Int32, len : Int32) : String
+        non_ascii = false
+        i = 0
+        while i < len
+          if ptr[start + i] >= 0x80_u8
+            non_ascii = true
+            break
           end
-          expected_sig = OpenSSL::HMAC.digest(:sha256, cfg.secret, signing_input)
-          unless provided_sig.size == expected_sig.size &&
-                 Crypto::Subtle.constant_time_compare(provided_sig, expected_sig)
-            raise AuthenticationError.new("Invalid JWT signature")
+          i += 1
+        end
+        String.new(len) do |buf|
+          buf.copy_from(ptr + start, len) if len > 0
+          {len, non_ascii ? 0 : len}
+        end
+      end
+
+      @[AlwaysInline]
+      private def slice_to_stripped_string_fast(ptr : Pointer(UInt8), start : Int32, len : Int32) : String
+        s = start
+        e = start + len
+        while s < e
+          b = ptr[s]
+          break unless b == ' '.ord.to_u8 || b == '\t'.ord.to_u8 || b == '\n'.ord.to_u8 || b == '\r'.ord.to_u8
+          s += 1
+        end
+        while e > s
+          b = ptr[e - 1]
+          break unless b == ' '.ord.to_u8 || b == '\t'.ord.to_u8 || b == '\n'.ord.to_u8 || b == '\r'.ord.to_u8
+          e -= 1
+        end
+        slice_to_string_fast(ptr, s, e - s)
+      end
+
+      # Case-insensitive ASCII role match directly on a byte slice (zero String allocations).
+      @[AlwaysInline]
+      private def parse_role_slice(ptr : Pointer(UInt8), start : Int32, len : Int32) : Role?
+        s = start
+        e = start + len
+        while s < e && (ptr[s] == ' '.ord.to_u8 || ptr[s] == '\t'.ord.to_u8 || ptr[s] == '\n'.ord.to_u8 || ptr[s] == '\r'.ord.to_u8)
+          s += 1
+        end
+        while e > s && (ptr[e - 1] == ' '.ord.to_u8 || ptr[e - 1] == '\t'.ord.to_u8 || ptr[e - 1] == '\n'.ord.to_u8 || ptr[e - 1] == '\r'.ord.to_u8)
+          e -= 1
+        end
+        n = e - s
+        case n
+        when 4
+          if eq_ascii_ci?(ptr, s, "read")
+            Role::Query
+          else
+            nil
           end
-        when "RS256", "ES256"
-          jwks = cfg.jwks_provider
-          unless jwks
-            raise AuthenticationError.new("Unsupported JWT algorithm: #{alg} (JWKS provider not configured)")
+        when 5
+          if eq_ascii_ci?(ptr, s, "query")
+            Role::Query
+          elsif eq_ascii_ci?(ptr, s, "write")
+            Role::Ingest
+          elsif eq_ascii_ci?(ptr, s, "admin") || eq_ascii_ci?(ptr, s, "owner")
+            Role::Admin
+          else
+            nil
           end
-          kid = header["kid"]?.try(&.as_s?)
-          unless jwks.verify(alg, signing_input, provided_sig, kid: kid, now: now)
-            raise AuthenticationError.new("Invalid JWT signature")
+        when 6
+          if eq_ascii_ci?(ptr, s, "ingest") || eq_ascii_ci?(ptr, s, "writer")
+            Role::Ingest
+          elsif eq_ascii_ci?(ptr, s, "reader")
+            Role::Query
+          else
+            nil
           end
+        when 9
+          eq_ascii_ci?(ptr, s, "superuser") ? Role::Admin : nil
         else
-          raise AuthenticationError.new("Unsupported JWT algorithm: #{alg.inspect}")
+          nil
+        end
+      end
+
+      @[AlwaysInline]
+      private def eq_ascii_ci?(ptr : Pointer(UInt8), start : Int32, lower : String) : Bool
+        lptr = lower.to_unsafe
+        i = 0
+        n = lower.bytesize
+        while i < n
+          b = ptr[start + i]
+          b = b + 32_u8 if b >= 'A'.ord.to_u8 && b <= 'Z'.ord.to_u8
+          return false unless b == lptr[i]
+          i += 1
+        end
+        true
+      end
+
+      # Fast streaming JWT claims parser & validator over decoded UTF-8 JSON bytes.
+      # Returns nil ONLY when encountering an escape sequence or non-standard JSON type
+      # that should be handled by `parse_and_validate_claims_fallback`.
+      # Raises `AuthenticationError` / `AuthorizationError` directly for claim validation failures.
+      private def parse_and_validate_claims_fast(
+        payload_slice : Bytes,
+        cfg : JwtConfig,
+        requested_tenant : String?,
+        now_unix : Int64,
+      ) : TenantContext?
+        ptr = payload_slice.to_unsafe
+        len = payload_slice.size
+        pos = skip_json_ws(ptr, 0, len)
+        return nil unless pos < len && ptr[pos] == '{'.ord.to_u8
+        pos = skip_json_ws(ptr, pos + 1, len)
+        return nil unless pos < len
+
+        has_exp = false
+        exp_val = 0_i64
+        has_nbf = false
+        nbf_val = 0_i64
+        iss_matched = false
+        aud_matched = false
+        tenant_start = -1
+        tenant_len = 0
+        project_start = -1
+        project_len = 0
+        sub_start = -1
+        sub_len = 0
+        roles = Set(Role).new
+        scopes = Set(String).new
+        has_primary_scopes = false
+        fallback_scope_start = -1
+        fallback_scope_len = 0
+
+        expected_iss = cfg.issuer
+        expected_aud = cfg.audience
+        tenant_claim = cfg.tenant_claim
+        project_claim = cfg.project_claim
+        roles_claim = cfg.roles_claim
+        scopes_claim = cfg.scopes_claim
+
+        if ptr[pos] == '}'.ord.to_u8
+          pos = skip_json_ws(ptr, pos + 1, len)
+          return nil unless pos == len
+        else
+          loop do
+            key = scan_plain_json_string(ptr, pos, len) || return nil
+            k_start, k_len, pos = key
+            pos = skip_json_ws(ptr, pos, len)
+            return nil unless pos < len && ptr[pos] == ':'.ord.to_u8
+            pos = skip_json_ws(ptr, pos + 1, len)
+            return nil unless pos < len
+
+            if slice_eq_str?(ptr, k_start, k_len, "exp")
+              parsed = parse_json_int64_claim(ptr, pos, len) || return nil
+              exp_val, pos = parsed
+              has_exp = true
+            elsif slice_eq_str?(ptr, k_start, k_len, "nbf")
+              parsed = parse_json_int64_claim(ptr, pos, len) || return nil
+              nbf_val, pos = parsed
+              has_nbf = true
+            elsif slice_eq_str?(ptr, k_start, k_len, "iss")
+              if expected_iss
+                val = scan_plain_json_string(ptr, pos, len) || return nil
+                v_start, v_len, pos = val
+                iss_matched = slice_eq_str?(ptr, v_start, v_len, expected_iss)
+              else
+                pos = skip_json_value(ptr, pos, len) || return nil
+              end
+            elsif slice_eq_str?(ptr, k_start, k_len, "aud")
+              if expected_aud
+                if ptr[pos] == '"'.ord.to_u8
+                  val = scan_plain_json_string(ptr, pos, len) || return nil
+                  v_start, v_len, pos = val
+                  aud_matched = slice_eq_str?(ptr, v_start, v_len, expected_aud)
+                elsif ptr[pos] == '['.ord.to_u8
+                  pos = skip_json_ws(ptr, pos + 1, len)
+                  return nil unless pos < len
+                  aud_matched = false
+                  if ptr[pos] == ']'.ord.to_u8
+                    pos += 1
+                  else
+                    loop do
+                      if ptr[pos] == '"'.ord.to_u8
+                        elem = scan_plain_json_string(ptr, pos, len) || return nil
+                        e_start, e_len, pos = elem
+                        aud_matched = true if !aud_matched && slice_eq_str?(ptr, e_start, e_len, expected_aud)
+                      else
+                        pos = skip_json_value(ptr, pos, len) || return nil
+                      end
+                      pos = skip_json_ws(ptr, pos, len)
+                      return nil unless pos < len
+                      if ptr[pos] == ','.ord.to_u8
+                        pos = skip_json_ws(ptr, pos + 1, len)
+                      elsif ptr[pos] == ']'.ord.to_u8
+                        pos += 1
+                        break
+                      else
+                        return nil
+                      end
+                    end
+                  end
+                else
+                  aud_matched = false
+                  pos = skip_json_value(ptr, pos, len) || return nil
+                end
+              else
+                pos = skip_json_value(ptr, pos, len) || return nil
+              end
+            elsif slice_eq_str?(ptr, k_start, k_len, tenant_claim)
+              if ptr[pos] == '"'.ord.to_u8
+                val = scan_plain_json_string(ptr, pos, len) || return nil
+                tenant_start, tenant_len, pos = val
+              else
+                tenant_start = -1
+                pos = skip_json_value(ptr, pos, len) || return nil
+              end
+            elsif slice_eq_str?(ptr, k_start, k_len, project_claim)
+              if ptr[pos] == '"'.ord.to_u8
+                val = scan_plain_json_string(ptr, pos, len) || return nil
+                project_start, project_len, pos = val
+              else
+                project_start = -1
+                pos = skip_json_value(ptr, pos, len) || return nil
+              end
+            elsif slice_eq_str?(ptr, k_start, k_len, "sub")
+              if ptr[pos] == '"'.ord.to_u8
+                val = scan_plain_json_string(ptr, pos, len) || return nil
+                sub_start, sub_len, pos = val
+              else
+                sub_start = -1
+                pos = skip_json_value(ptr, pos, len) || return nil
+              end
+            elsif slice_eq_str?(ptr, k_start, k_len, roles_claim)
+              roles.clear
+              if ptr[pos] == '['.ord.to_u8
+                pos = skip_json_ws(ptr, pos + 1, len)
+                return nil unless pos < len
+                if ptr[pos] == ']'.ord.to_u8
+                  pos += 1
+                else
+                  loop do
+                    if ptr[pos] == '"'.ord.to_u8
+                      elem = scan_plain_json_string(ptr, pos, len) || return nil
+                      e_start, e_len, pos = elem
+                      if role = parse_role_slice(ptr, e_start, e_len)
+                        roles.add(role)
+                      end
+                    else
+                      pos = skip_json_value(ptr, pos, len) || return nil
+                    end
+                    pos = skip_json_ws(ptr, pos, len)
+                    return nil unless pos < len
+                    if ptr[pos] == ','.ord.to_u8
+                      pos = skip_json_ws(ptr, pos + 1, len)
+                    elsif ptr[pos] == ']'.ord.to_u8
+                      pos += 1
+                      break
+                    else
+                      return nil
+                    end
+                  end
+                end
+              elsif ptr[pos] == '"'.ord.to_u8
+                val = scan_plain_json_string(ptr, pos, len) || return nil
+                v_start, v_len, pos = val
+                p = v_start
+                v_end = v_start + v_len
+                while p < v_end
+                  while p < v_end && (ptr[p] == ' '.ord.to_u8 || ptr[p] == ','.ord.to_u8 || ptr[p] == '\t'.ord.to_u8 || ptr[p] == '\n'.ord.to_u8 || ptr[p] == '\r'.ord.to_u8)
+                    p += 1
+                  end
+                  w_start = p
+                  while p < v_end && !(ptr[p] == ' '.ord.to_u8 || ptr[p] == ','.ord.to_u8 || ptr[p] == '\t'.ord.to_u8 || ptr[p] == '\n'.ord.to_u8 || ptr[p] == '\r'.ord.to_u8)
+                    p += 1
+                  end
+                  if p > w_start
+                    if role = parse_role_slice(ptr, w_start, p - w_start)
+                      roles.add(role)
+                    end
+                  end
+                end
+              else
+                pos = skip_json_value(ptr, pos, len) || return nil
+              end
+            elsif slice_eq_str?(ptr, k_start, k_len, scopes_claim)
+              has_primary_scopes = true
+              scopes.clear
+              if ptr[pos] == '"'.ord.to_u8
+                val = scan_plain_json_string(ptr, pos, len) || return nil
+                v_start, v_len, pos = val
+                add_scopes_from_slice(scopes, ptr, v_start, v_len)
+              elsif ptr[pos] == '['.ord.to_u8
+                pos = parse_scopes_array_fast(scopes, ptr, pos, len) || return nil
+              else
+                pos = skip_json_value(ptr, pos, len) || return nil
+              end
+            elsif scopes_claim != "scope" && slice_eq_str?(ptr, k_start, k_len, "scope")
+              if ptr[pos] == '"'.ord.to_u8
+                val = scan_plain_json_string(ptr, pos, len) || return nil
+                fallback_scope_start, fallback_scope_len, pos = val
+              elsif ptr[pos] == '['.ord.to_u8
+                if !has_primary_scopes
+                  scopes.clear
+                  pos = parse_scopes_array_fast(scopes, ptr, pos, len) || return nil
+                  fallback_scope_start = -2
+                else
+                  pos = skip_json_value(ptr, pos, len) || return nil
+                end
+              else
+                pos = skip_json_value(ptr, pos, len) || return nil
+              end
+            else
+              pos = skip_json_value(ptr, pos, len) || return nil
+            end
+
+            pos = skip_json_ws(ptr, pos, len)
+            return nil unless pos < len
+            if ptr[pos] == ','.ord.to_u8
+              pos = skip_json_ws(ptr, pos + 1, len)
+            elsif ptr[pos] == '}'.ord.to_u8
+              pos = skip_json_ws(ptr, pos + 1, len)
+              return nil unless pos == len
+              break
+            else
+              return nil
+            end
+          end
         end
 
+        if has_exp && now_unix > exp_val + cfg.leeway_seconds
+          raise AuthenticationError.new("JWT token has expired")
+        end
+        if has_nbf && now_unix + cfg.leeway_seconds < nbf_val
+          raise AuthenticationError.new("JWT token is not yet valid")
+        end
+        if expected_iss && !iss_matched
+          raise AuthenticationError.new("Invalid JWT issuer")
+        end
+        if expected_aud && !aud_matched
+          raise AuthenticationError.new("Invalid JWT audience")
+        end
+
+        if tenant_start < 0
+          raise AuthenticationError.new("JWT missing #{tenant_claim} claim")
+        end
+        tenant_id = slice_to_stripped_string_fast(ptr, tenant_start, tenant_len)
+        if tenant_id.empty?
+          raise AuthenticationError.new("JWT missing #{tenant_claim} claim")
+        end
+
+        project_id = if project_start >= 0
+                       p_str = slice_to_stripped_string_fast(ptr, project_start, project_len)
+                       p_str.empty? ? "default" : p_str
+                     else
+                       "default"
+                     end
+
+        principal = if sub_start >= 0
+                      slice_to_string_fast(ptr, sub_start, sub_len)
+                    else
+                      "jwt:#{tenant_id}"
+                    end
+
+        if !has_primary_scopes && fallback_scope_start >= 0
+          add_scopes_from_slice(scopes, ptr, fallback_scope_start, fallback_scope_len)
+        end
+
+        effective_tenant = resolve_tenant_override(
+          base_tenant: tenant_id,
+          requested_tenant: requested_tenant,
+          allow_override: roles.includes?(Role::Admin),
+        )
+
+        TenantContext.new(
+          tenant_id: effective_tenant,
+          project_id: project_id,
+          principal: principal,
+          roles: roles,
+          scopes: scopes,
+        )
+      end
+
+      private def add_scopes_from_slice(scopes : Set(String), ptr : Pointer(UInt8), start : Int32, len : Int32) : Nil
+        p = start
+        end_pos = start + len
+        while p < end_pos
+          while p < end_pos
+            b = ptr[p]
+            break unless b == ' '.ord.to_u8 || b == ','.ord.to_u8 || b == '\t'.ord.to_u8 || b == '\n'.ord.to_u8 || b == '\r'.ord.to_u8
+            p += 1
+          end
+          w_start = p
+          while p < end_pos
+            b = ptr[p]
+            break if b == ' '.ord.to_u8 || b == ','.ord.to_u8 || b == '\t'.ord.to_u8 || b == '\n'.ord.to_u8 || b == '\r'.ord.to_u8
+            p += 1
+          end
+          if p > w_start
+            scopes.add(slice_to_string_fast(ptr, w_start, p - w_start))
+          end
+        end
+      end
+
+      private def parse_scopes_array_fast(scopes : Set(String), ptr : Pointer(UInt8), pos : Int32, len : Int32) : Int32?
+        pos = skip_json_ws(ptr, pos + 1, len)
+        return nil unless pos < len
+        return pos + 1 if ptr[pos] == ']'.ord.to_u8
+        loop do
+          if ptr[pos] == '"'.ord.to_u8
+            elem = scan_plain_json_string(ptr, pos, len) || return nil
+            e_start, e_len, pos = elem
+            scopes.add(slice_to_string_fast(ptr, e_start, e_len)) if e_len > 0
+          else
+            pos = skip_json_value(ptr, pos, len) || return nil
+          end
+          pos = skip_json_ws(ptr, pos, len)
+          return nil unless pos < len
+          if ptr[pos] == ','.ord.to_u8
+            pos = skip_json_ws(ptr, pos + 1, len)
+          elsif ptr[pos] == ']'.ord.to_u8
+            return pos + 1
+          else
+            return nil
+          end
+        end
+      end
+
+      private def parse_and_validate_claims_fallback(
+        payload_bytes : Bytes,
+        cfg : JwtConfig,
+        requested_tenant : String?,
+        now_unix : Int64,
+      ) : TenantContext
         claims = begin
           JSON.parse(String.new(payload_bytes)).as_h?
         rescue JSON::ParseException
@@ -401,7 +1294,6 @@ module Querious
         end
         raise AuthenticationError.new("Invalid JWT claims") unless claims
 
-        now_unix = now.to_unix
         if exp_any = claims["exp"]?
           exp = parse_claim_int64(exp_any) || raise AuthenticationError.new("Invalid JWT exp claim")
           if now_unix > exp + cfg.leeway_seconds

@@ -2,6 +2,7 @@ require "deque"
 require "digest/sha256"
 require "file_utils"
 require "json"
+require "./fast_sha256"
 
 module Querious
   module Security
@@ -150,8 +151,8 @@ module Querious
         details : Hash(String, String) = {} of String => String,
         timestamp : Time = Time.utc,
       ) : AuditEntry
-        ts_utc = truncate_to_micros(timestamp.to_utc)
-        details_copy = details.dup
+        ts_utc = truncate_to_micros(timestamp)
+        details_copy = details.empty? ? Hash(String, String).new : details.dup
 
         entry = @mutex.synchronize do
           next_seq = @seq + 1_i64
@@ -210,6 +211,19 @@ module Querious
         return [] of AuditEntry if limit <= 0
 
         @mutex.synchronize do
+          if tenant_id.nil? && action.nil?
+            total = @entries.size
+            count = total < limit ? total : limit
+            start = total - count
+            result = Array(AuditEntry).new(count)
+            i = start
+            while i < total
+              result << @entries[i]
+              i += 1
+            end
+            return result
+          end
+
           matched = [] of AuditEntry
           @entries.each do |e|
             next if tenant_id && e.tenant_id != tenant_id
@@ -235,14 +249,16 @@ module Querious
 
         expected_prev = initial_prev_hash
         prev_seq : Int64? = nil
+        hex_buf = uninitialized UInt8[64]
 
         entries.each do |entry|
           if ps = prev_seq
             return false unless entry.seq == ps + 1_i64
           end
           return false unless entry.prev_hash == expected_prev
+          return false unless entry.entry_hash.bytesize == 64
 
-          expected_hash = compute_hash(
+          digest = compute_hash_digest(
             prev_hash: entry.prev_hash,
             seq: entry.seq,
             timestamp: entry.timestamp,
@@ -253,13 +269,280 @@ module Querious
             outcome: entry.outcome,
             details: entry.details,
           )
-          return false unless entry.entry_hash == expected_hash
+          encode_hex_64(digest, hex_buf.to_unsafe)
+          return false unless Slice.new(hex_buf.to_unsafe, 64) == entry.entry_hash.to_slice
 
           expected_prev = entry.entry_hash
           prev_seq = entry.seq
         end
 
         true
+      end
+
+      private HEX_LOWER  = "0123456789abcdef".to_slice
+      private TWO_DIGITS = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899".to_slice
+
+      # Stack-allocated buffered SHA-256 writer that streams canonical JSON directly into
+      # OpenSSL SHA256_CTX with zero heap allocations.
+      private struct StackSha256Writer
+        @ctx : LibCrypto::MetricsSHA256Ctx
+        @buf : StaticArray(UInt8, 512)
+        @pos : Int32
+
+        def initialize
+          @ctx = uninitialized LibCrypto::MetricsSHA256Ctx
+          @buf = uninitialized UInt8[512]
+          @pos = 0
+          LibCrypto.metrics_sha256_init(pointerof(@ctx))
+        end
+
+        @[AlwaysInline]
+        def flush : Nil
+          if @pos > 0
+            LibCrypto.metrics_sha256_update(pointerof(@ctx), @buf.to_unsafe, @pos)
+            @pos = 0
+          end
+        end
+
+        @[AlwaysInline]
+        def write_byte(b : UInt8) : Nil
+          flush if @pos == 512
+          @buf.to_unsafe[@pos] = b
+          @pos += 1
+        end
+
+        @[AlwaysInline]
+        def write_bytes(ptr : Pointer(UInt8), len : Int32) : Nil
+          return if len <= 0
+          if @pos + len <= 512
+            (@buf.to_unsafe + @pos).copy_from(ptr, len)
+            @pos += len
+          else
+            flush
+            if len >= 512
+              LibCrypto.metrics_sha256_update(pointerof(@ctx), ptr, len)
+            else
+              @buf.to_unsafe.copy_from(ptr, len)
+              @pos = len
+            end
+          end
+        end
+
+        @[AlwaysInline]
+        def write_raw(str : String) : Nil
+          write_bytes(str.to_unsafe, str.bytesize)
+        end
+
+        def write_int64(value : Int64) : Nil
+          if value == 0_i64
+            write_byte('0'.ord.to_u8)
+            return
+          end
+          tmp = uninitialized UInt8[24]
+          tptr = tmp.to_unsafe
+          pos = 0
+          u : UInt64
+          if value < 0_i64
+            write_byte('-'.ord.to_u8)
+            u = 0_u64 &- value.to_u64!
+          else
+            u = value.to_u64!
+          end
+          while u > 0_u64
+            tptr[pos] = ('0'.ord.to_u8 + (u % 10_u64).to_u8)
+            u //= 10_u64
+            pos += 1
+          end
+          flush if @pos + pos > 512
+          bptr = @buf.to_unsafe
+          while pos > 0
+            pos -= 1
+            bptr[@pos] = tptr[pos]
+            @pos += 1
+          end
+        end
+
+        # Writes a JSON-escaped string (with enclosing double quotes) matching `JSON::Builder`.
+        def write_json_string(str : String) : Nil
+          write_byte('"'.ord.to_u8)
+          ptr = str.to_unsafe
+          len = str.bytesize
+          start = 0
+          i = 0
+          hex_ptr = HEX_LOWER.to_unsafe
+          while i < len
+            b = ptr[i]
+            if b == '"'.ord.to_u8 || b == '\\'.ord.to_u8 || b < 0x20_u8
+              write_bytes(ptr + start, i - start) if i > start
+              case b
+              when '"'.ord.to_u8  then write_raw(%(\\"))
+              when '\\'.ord.to_u8 then write_raw(%(\\\\))
+              when '\b'.ord.to_u8 then write_raw(%(\\b))
+              when '\f'.ord.to_u8 then write_raw(%(\\f))
+              when '\n'.ord.to_u8 then write_raw(%(\\n))
+              when '\r'.ord.to_u8 then write_raw(%(\\r))
+              when '\t'.ord.to_u8 then write_raw(%(\\t))
+              else
+                write_raw("\\u00")
+                write_byte(hex_ptr[b >> 4])
+                write_byte(hex_ptr[b & 0x0f_u8])
+              end
+              start = i + 1
+            end
+            i += 1
+          end
+          write_bytes(ptr + start, len - start) if start < len
+          write_byte('"'.ord.to_u8)
+        end
+
+        # Formats `timestamp.to_utc.to_rfc3339(fraction_digits: 6)` directly into 27 ASCII bytes
+        # without heap allocation for standard UTC dates (1970-01-01..9999-12-31).
+        def write_rfc3339_micros(timestamp : Time) : Nil
+          ts_utc = timestamp.utc? ? timestamp : timestamp.to_utc
+          unix_secs = ts_utc.to_unix
+          if unix_secs >= 0_i64 && unix_secs < 253_402_300_800_i64
+            # Hinnant civil-from-days algorithm
+            z = (unix_secs // 86_400_i64) + 719_468_i64
+            era = z // 146_097_i64
+            doe = z - era * 146_097_i64
+            yoe = (doe - doe // 1460_i64 + doe // 36_524_i64 - doe // 146_096_i64) // 365_i64
+            y = (yoe + era * 400_i64).to_i32
+            doy = doe - (365_i64 * yoe + yoe // 4_i64 - yoe // 100_i64)
+            mp = (5_i64 * doy + 2_i64) // 153_i64
+            d = (doy - (153_i64 * mp + 2_i64) // 5_i64 + 1_i64).to_i32
+            m = (mp < 10_i64 ? mp + 3_i64 : mp - 9_i64).to_i32
+            y += 1 if m <= 2
+
+            sec_of_day = (unix_secs % 86_400_i64).to_i32
+            hour = sec_of_day // 3600
+            rem = sec_of_day - hour * 3600
+            minute = rem // 60
+            second = rem - minute * 60
+            micros = ts_utc.nanosecond // 1_000
+
+            flush if @pos + 29 > 512
+            b = @buf.to_unsafe + @pos
+            td = TWO_DIGITS.to_unsafe
+
+            b[0] = '"'.ord.to_u8
+            yh = (y // 100) << 1
+            yl = (y % 100) << 1
+            b[1] = td[yh]
+            b[2] = td[yh + 1]
+            b[3] = td[yl]
+            b[4] = td[yl + 1]
+            b[5] = '-'.ord.to_u8
+            mi = m << 1
+            b[6] = td[mi]
+            b[7] = td[mi + 1]
+            b[8] = '-'.ord.to_u8
+            di = d << 1
+            b[9] = td[di]
+            b[10] = td[di + 1]
+            b[11] = 'T'.ord.to_u8
+            hi = hour << 1
+            b[12] = td[hi]
+            b[13] = td[hi + 1]
+            b[14] = ':'.ord.to_u8
+            mni = minute << 1
+            b[15] = td[mni]
+            b[16] = td[mni + 1]
+            b[17] = ':'.ord.to_u8
+            si = second << 1
+            b[18] = td[si]
+            b[19] = td[si + 1]
+            b[20] = '.'.ord.to_u8
+            u_hi = (micros // 10_000) << 1
+            u_mid = ((micros // 100) % 100) << 1
+            u_lo = (micros % 100) << 1
+            b[21] = td[u_hi]
+            b[22] = td[u_hi + 1]
+            b[23] = td[u_mid]
+            b[24] = td[u_mid + 1]
+            b[25] = td[u_lo]
+            b[26] = td[u_lo + 1]
+            b[27] = 'Z'.ord.to_u8
+            b[28] = '"'.ord.to_u8
+            @pos += 29
+          else
+            write_json_string(ts_utc.to_rfc3339(fraction_digits: 6))
+          end
+        end
+
+        def final_digest : StaticArray(UInt8, 32)
+          flush
+          out_digest = uninitialized UInt8[32]
+          LibCrypto.metrics_sha256_final(out_digest.to_unsafe, pointerof(@ctx))
+          out_digest
+        end
+      end
+
+      @[AlwaysInline]
+      private def self.encode_hex_64(digest : StaticArray(UInt8, 32), dest : Pointer(UInt8)) : Nil
+        hex_ptr = HEX_LOWER.to_unsafe
+        d_ptr = digest.to_unsafe
+        i = 0
+        while i < 32
+          b = d_ptr[i]
+          dest[i << 1] = hex_ptr[b >> 4]
+          dest[(i << 1) | 1] = hex_ptr[b & 0x0f_u8]
+          i += 1
+        end
+      end
+
+      private def self.compute_hash_digest(
+        prev_hash : String,
+        seq : Int64,
+        timestamp : Time,
+        action : String,
+        actor : String,
+        tenant_id : String,
+        resource : String,
+        outcome : String,
+        details : Hash(String, String),
+      ) : StaticArray(UInt8, 32)
+        w = StackSha256Writer.new
+        w.write_raw(%({"prev_hash":))
+        w.write_json_string(prev_hash)
+        w.write_raw(%(,"seq":))
+        w.write_int64(seq)
+        w.write_raw(%(,"timestamp":))
+        w.write_rfc3339_micros(timestamp)
+        w.write_raw(%(,"action":))
+        w.write_json_string(action)
+        w.write_raw(%(,"actor":))
+        w.write_json_string(actor)
+        w.write_raw(%(,"tenant_id":))
+        w.write_json_string(tenant_id)
+        w.write_raw(%(,"resource":))
+        w.write_json_string(resource)
+        w.write_raw(%(,"outcome":))
+        w.write_json_string(outcome)
+        w.write_raw(%(,"details":{))
+
+        case details.size
+        when 0
+          # empty object
+        when 1
+          details.each do |k, v|
+            w.write_json_string(k)
+            w.write_byte(':'.ord.to_u8)
+            w.write_json_string(v)
+          end
+        else
+          sorted_keys = details.keys.sort!
+          first = true
+          sorted_keys.each do |k|
+            w.write_byte(','.ord.to_u8) unless first
+            first = false
+            w.write_json_string(k)
+            w.write_byte(':'.ord.to_u8)
+            w.write_json_string(details[k])
+          end
+        end
+
+        w.write_raw("}}")
+        w.final_digest
       end
 
       def self.compute_hash(
@@ -273,32 +556,27 @@ module Querious
         outcome : String,
         details : Hash(String, String),
       ) : String
-        sorted_keys = details.keys.sort!
-        canonical = JSON.build do |json|
-          json.object do
-            json.field "prev_hash", prev_hash
-            json.field "seq", seq
-            json.field "timestamp", timestamp.to_utc.to_rfc3339(fraction_digits: 6)
-            json.field "action", action
-            json.field "actor", actor
-            json.field "tenant_id", tenant_id
-            json.field "resource", resource
-            json.field "outcome", outcome
-            json.field "details" do
-              json.object do
-                sorted_keys.each do |k|
-                  json.field k, details[k]
-                end
-              end
-            end
-          end
+        digest = compute_hash_digest(
+          prev_hash: prev_hash,
+          seq: seq,
+          timestamp: timestamp,
+          action: action,
+          actor: actor,
+          tenant_id: tenant_id,
+          resource: resource,
+          outcome: outcome,
+          details: details,
+        )
+        String.new(64) do |buf|
+          encode_hex_64(digest, buf)
+          {64, 64}
         end
-        Digest::SHA256.hexdigest(canonical)
       end
 
       private def truncate_to_micros(ts : Time) : Time
-        micro_nanos = (ts.nanosecond // 1_000) * 1_000
-        Time.utc(ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second, nanosecond: micro_nanos)
+        ts_utc = ts.utc? ? ts : ts.to_utc
+        rem = ts_utc.nanosecond % 1_000
+        rem == 0 ? ts_utc : ts_utc - rem.nanoseconds
       end
     end
   end
