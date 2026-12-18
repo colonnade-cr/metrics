@@ -63,8 +63,8 @@ private module TestKeyHelper
 
   private def self.extract_rsa_n_e(spki_der : Bytes) : {Bytes, Bytes}
     _, seq, _ = read_tlv(spki_der, 0)
-    _, _, pos = read_tlv(seq, 0)         # AlgorithmIdentifier
-    _, bit_str, _ = read_tlv(seq, pos)   # BIT STRING (first byte is unused bits 0x00)
+    _, _, pos = read_tlv(seq, 0)       # AlgorithmIdentifier
+    _, bit_str, _ = read_tlv(seq, pos) # BIT STRING (first byte is unused bits 0x00)
     rsa_pub_der = bit_str[1..]
     _, rsa_seq, _ = read_tlv(rsa_pub_der, 0)
     _, n_raw, pos2 = read_tlv(rsa_seq, 0)
