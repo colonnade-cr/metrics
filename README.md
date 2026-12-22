@@ -7,7 +7,7 @@ Per-operator execution instrumentation, `EXPLAIN ANALYZE`, virtual `system.*` in
 - **Lock-free operator metrics & `EXPLAIN ANALYZE`:** `OperatorMetrics` and `InstrumentedExec` wrap physical plans to measure rows, batches, bytes, elapsed compute time, and output formatted `EXPLAIN ANALYZE` trees via `Session#explain_analyze`.
 - **Virtual `system.*` catalog:** `Session#register_system_schema` exposes live `system.tables`, `system.queries`, and `system.metrics` SQL tables backed by `QueryRegistry`.
 - **Multi-tenant authentication & authorization:** `TenantContext`, `AuthProvider` (API key / JWT / JWKS verification via `JwksClient`), and `ReloadableTlsContext` for zero-downtime certificate rotation.
-- **Quotas, metering & audit logging:** `QuotaEnforcer`, `UsageMeter`, structured `AuditLog`, `StructuredLogger`, and `ControlPlane` hooks.
+- **Quotas, metering & audit logging:** `QuotaEnforcer`, `UsageMeter`, structured `AuditLog`, and `ControlPlane` hooks.
 - **Streaming rules engine:** `Querious::Rules` evaluates threshold and alerting rules over query metrics and telemetry streams.
 
 ## Installation
