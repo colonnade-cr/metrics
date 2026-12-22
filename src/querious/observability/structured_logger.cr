@@ -1,4 +1,5 @@
 require "json"
+require "sync"
 
 module Querious
   module Observability
@@ -55,7 +56,7 @@ module Querious
       getter node_id : String?
       getter role : String?
 
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
 
       def initialize(
         @io : IO = STDERR,

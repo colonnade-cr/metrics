@@ -8,7 +8,7 @@ private class NonRewritableExec < Querious::ExecutionPlan
   def initialize(@child : Querious::ExecutionPlan)
   end
 
-  def schema : Querious::Columnar::Schema
+  def schema : Arrow::Schema
     @child.schema
   end
 
@@ -30,10 +30,10 @@ private class NonRewritableExec < Querious::ExecutionPlan
   end
 end
 
-private def read_strings(batches : Array(Querious::Columnar::RecordBatch), col_name : String) : Array(String?)
+private def read_strings(batches : Array(Arrow::RecordBatch), col_name : String) : Array(String?)
   result = [] of String?
   batches.each do |b|
-    arr = b[col_name].as(Querious::Columnar::Utf8ViewArray)
+    arr = b[col_name].as(Arrow::Utf8ViewArray)
     if sel = b.selection
       sel.length.times { |i| result << arr[sel[i].to_i32] }
     else
@@ -43,10 +43,10 @@ private def read_strings(batches : Array(Querious::Columnar::RecordBatch), col_n
   result
 end
 
-private def read_i64s(batches : Array(Querious::Columnar::RecordBatch), col_name : String) : Array(Int64?)
+private def read_i64s(batches : Array(Arrow::RecordBatch), col_name : String) : Array(Int64?)
   result = [] of Int64?
   batches.each do |b|
-    arr = b[col_name].as(Querious::Columnar::Int64Array)
+    arr = b[col_name].as(Arrow::Int64Array)
     if sel = b.selection
       sel.length.times { |i| result << arr[sel[i].to_i32] }
     else
@@ -56,10 +56,10 @@ private def read_i64s(batches : Array(Querious::Columnar::RecordBatch), col_name
   result
 end
 
-private def read_i32s(batches : Array(Querious::Columnar::RecordBatch), col_name : String) : Array(Int32?)
+private def read_i32s(batches : Array(Arrow::RecordBatch), col_name : String) : Array(Int32?)
   result = [] of Int32?
   batches.each do |b|
-    arr = b[col_name].as(Querious::Columnar::Int32Array)
+    arr = b[col_name].as(Arrow::Int32Array)
     if sel = b.selection
       sel.length.times { |i| result << arr[sel[i].to_i32] }
     else
@@ -70,10 +70,10 @@ private def read_i32s(batches : Array(Querious::Columnar::RecordBatch), col_name
 end
 
 describe "Querious Query Execution Metrics & Virtual System Catalog" do
-  sales_schema = Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-    Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
-    Querious::Columnar::Field.new("qty", Querious::Columnar::DataType.int64, nullable: false),
+  sales_schema = Arrow::Schema.new([
+    Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
+    Arrow::Field.new("qty", Arrow::DataType.int64, nullable: false),
   ])
 
   it "formats MetricsSnapshot cleanly and tracks OperatorMetrics atomically" do
@@ -110,16 +110,16 @@ describe "Querious Query Execution Metrics & Virtual System Catalog" do
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
       registry = Querious::Metrics::QueryRegistry.new
 
-      b1 = Querious::Columnar::RecordBatch.new(sales_schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(["east", "west", "east"], pool: pool),
-        Querious::Columnar::Float64Array.from_values([10.0, 100.0, 40.0], pool: pool),
-        Querious::Columnar::Int64Array.from_values([2_i64, 1_i64, 3_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
-      b2 = Querious::Columnar::RecordBatch.new(sales_schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(["north", "west", "south"], pool: pool),
-        Querious::Columnar::Float64Array.from_values([5.0, 50.0, 25.0], pool: pool),
-        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64, 2_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      b1 = Arrow::RecordBatch.new(sales_schema, [
+        Arrow::Utf8ViewArray.from_values(["east", "west", "east"], pool: pool),
+        Arrow::Float64Array.from_values([10.0, 100.0, 40.0], pool: pool),
+        Arrow::Int64Array.from_values([2_i64, 1_i64, 3_i64], pool: pool),
+      ] of Arrow::ColumnArray)
+      b2 = Arrow::RecordBatch.new(sales_schema, [
+        Arrow::Utf8ViewArray.from_values(["north", "west", "south"], pool: pool),
+        Arrow::Float64Array.from_values([5.0, 50.0, 25.0], pool: pool),
+        Arrow::Int64Array.from_values([1_i64, 2_i64, 2_i64], pool: pool),
+      ] of Arrow::ColumnArray)
 
       tbl = session.register_batches("sales", sales_schema, [b1, b2])
 
@@ -146,8 +146,8 @@ describe "Querious Query Execution Metrics & Virtual System Catalog" do
         total_rows = batches.sum(0_i64) { |b| b.row_count.to_i64 }
         total_rows.should eq(3_i64)
 
-        regions = batches.flat_map { |b| b["region"].as(Querious::Columnar::Utf8ViewArray).to_a }
-        revenues = batches.flat_map { |b| b["revenue"].as(Querious::Columnar::Float64Array).to_a }
+        regions = batches.flat_map { |b| b["region"].as(Arrow::Utf8ViewArray).to_a }
+        revenues = batches.flat_map { |b| b["revenue"].as(Arrow::Float64Array).to_a }
         regions.should eq(["west", "east", "south"])
         revenues.should eq([200.0, 140.0, 50.0])
 
@@ -200,21 +200,21 @@ describe "Querious Query Execution Metrics & Virtual System Catalog" do
 
       # Register user tables in default and custom schemas
       session.register_schema("analytics")
-      users_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("name", Querious::Columnar::DataType.utf8_view, nullable: false),
+      users_schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
       ])
-      u_batch = Querious::Columnar::RecordBatch.new(users_schema, [
-        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64, 3_i64], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["alice", "bob", "carol"], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      u_batch = Arrow::RecordBatch.new(users_schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["alice", "bob", "carol"], pool: pool),
+      ] of Arrow::ColumnArray)
       u_tbl = session.register_batches("users", users_schema, [u_batch])
 
-      s_batch = Querious::Columnar::RecordBatch.new(sales_schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(["east", "west"], pool: pool),
-        Querious::Columnar::Float64Array.from_values([10.0, 20.0], pool: pool),
-        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      s_batch = Arrow::RecordBatch.new(sales_schema, [
+        Arrow::Utf8ViewArray.from_values(["east", "west"], pool: pool),
+        Arrow::Float64Array.from_values([10.0, 20.0], pool: pool),
+        Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+      ] of Arrow::ColumnArray)
       s_tbl = session.register_batches("analytics.sales", sales_schema, [s_batch])
 
       begin
@@ -223,8 +223,8 @@ describe "Querious Query Execution Metrics & Virtual System Catalog" do
           session.sql("SELECT table_name, column_count FROM system.tables ORDER BY table_name")
         )
         begin
-          t_names = tables_batches.flat_map { |b| b["table_name"].as(Querious::Columnar::Utf8ViewArray).to_a }
-          c_counts = tables_batches.flat_map { |b| b["column_count"].as(Querious::Columnar::Int32Array).to_a }
+          t_names = tables_batches.flat_map { |b| b["table_name"].as(Arrow::Utf8ViewArray).to_a }
+          c_counts = tables_batches.flat_map { |b| b["column_count"].as(Arrow::Int32Array).to_a }
 
           t_names.should eq(["metrics", "queries", "sales", "tables", "users"])
           c_counts.should eq([6, 6, 3, 5, 2])
@@ -239,10 +239,10 @@ describe "Querious Query Execution Metrics & Virtual System Catalog" do
         begin
           filtered_tables.size.should eq(1)
           fb = filtered_tables[0]
-          fb["catalog_name"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["querious"])
-          fb["schema_name"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["analytics"])
-          fb["table_name"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["sales"])
-          fb["boundedness"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["Bounded"])
+          fb["catalog_name"].as(Arrow::Utf8ViewArray).to_a.should eq(["querious"])
+          fb["schema_name"].as(Arrow::Utf8ViewArray).to_a.should eq(["analytics"])
+          fb["table_name"].as(Arrow::Utf8ViewArray).to_a.should eq(["sales"])
+          fb["boundedness"].as(Arrow::Utf8ViewArray).to_a.should eq(["Bounded"])
         ensure
           filtered_tables.each(&.release)
         end
@@ -261,8 +261,8 @@ describe "Querious Query Execution Metrics & Virtual System Catalog" do
           session.sql("SELECT sql, output_rows FROM system.queries")
         )
         begin
-          sqls = queries_batches.flat_map { |b| b["sql"].as(Querious::Columnar::Utf8ViewArray).to_a }
-          rows = queries_batches.flat_map { |b| b["output_rows"].as(Querious::Columnar::Int64Array).to_a }
+          sqls = queries_batches.flat_map { |b| b["sql"].as(Arrow::Utf8ViewArray).to_a }
+          rows = queries_batches.flat_map { |b| b["output_rows"].as(Arrow::Int64Array).to_a }
           sqls.should eq([q1_sql, q2_sql])
           rows.should eq([2_i64, 2_i64])
         ensure

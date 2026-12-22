@@ -1,4 +1,5 @@
 require "deque"
+require "sync"
 require "querious-engine"
 
 module Querious
@@ -179,16 +180,16 @@ module Querious
       getter inner : RecordBatchStream
       getter metrics : OperatorMetrics
 
-      @pool : Columnar::MemoryPool
+      @pool : Arrow::MemoryPool
 
       def initialize(
         @inner : RecordBatchStream,
         @metrics : OperatorMetrics,
-        @pool : Columnar::MemoryPool,
+        @pool : Arrow::MemoryPool,
       )
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @inner.schema
       end
 
@@ -197,7 +198,7 @@ module Querious
         begin
           msg = @inner.next_message
           case msg
-          when Columnar::RecordBatch
+          when Arrow::RecordBatch
             @metrics.record_batch(msg.row_count.to_i64)
           when Watermark
             @metrics.record_watermark(msg.timestamp)
@@ -259,7 +260,7 @@ module Querious
         end
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @inner.schema
       end
 
@@ -377,7 +378,7 @@ module Querious
 
       getter max_entries : Int32
 
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
       @entries : Deque(Entry)
       @next_id = Atomic(Int64).new(0_i64)
 
@@ -441,14 +442,14 @@ module Querious
         session : Session,
         sql : String,
         cancellation : CancellationToken = CancellationToken.new,
-      ) : {Array(Columnar::RecordBatch), String, QueryRecord}
+      ) : {Array(Arrow::RecordBatch), String, QueryRecord}
         seq = @next_id.add(1_i64) + 1_i64
         query_id = "q-#{seq}"
         started_at_ns = Time.utc.to_unix_ns.to_i64
         t0 = Time.instant
 
         instrumented : InstrumentedExec? = nil
-        batches = [] of Columnar::RecordBatch
+        batches = [] of Arrow::RecordBatch
 
         begin
           logical = session.sql(sql)

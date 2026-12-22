@@ -5,6 +5,7 @@ require "digest/sha256"
 require "http/headers"
 require "json"
 require "openssl/hmac"
+require "sync"
 require "querious-engine"
 require "./fast_sha256"
 require "./tenant_context"
@@ -190,7 +191,7 @@ module Querious
         tbl
       end
 
-      @mutex = Mutex.new
+      @mutex = Sync::RWLock.new
       @api_keys = [] of ApiKeyEntry
       @hashed_api_keys = [] of HashedApiKeyEntry
       @managed_api_keys = [] of HashedApiKeyEntry
@@ -230,14 +231,14 @@ module Querious
           trusted_tenant_header: trusted_tenant_header,
         )
 
-        @mutex.synchronize do
+        @mutex.write do
           @api_keys.reject! { |e| e.key.bytesize == key.bytesize && Crypto::Subtle.constant_time_compare(e.key.to_slice, key.to_slice) }
           @api_keys << entry
         end
       end
 
       def remove_api_key(key : String) : Bool
-        @mutex.synchronize do
+        @mutex.write do
           before = @api_keys.size
           @api_keys.reject! { |e| e.key.bytesize == key.bytesize && Crypto::Subtle.constant_time_compare(e.key.to_slice, key.to_slice) }
           @api_keys.size < before
@@ -272,14 +273,14 @@ module Querious
           expires_at: expires_at,
         )
 
-        @mutex.synchronize do
+        @mutex.write do
           @hashed_api_keys.reject! { |e| e.key_id == key_id }
           @hashed_api_keys << entry
         end
       end
 
       def remove_hashed_api_key(key_id : String) : Bool
-        @mutex.synchronize do
+        @mutex.write do
           before = @hashed_api_keys.size
           @hashed_api_keys.reject! { |e| e.key_id == key_id }
           @hashed_api_keys.size < before
@@ -290,7 +291,7 @@ module Querious
       # disturbing statically configured keys.
       def replace_managed_api_keys(entries : Enumerable(HashedApiKeyEntry)) : Nil
         copy = entries.to_a
-        @mutex.synchronize do
+        @mutex.write do
           @managed_api_keys = copy
         end
       end
@@ -318,7 +319,7 @@ module Querious
           jwks_provider: jwks_provider,
         )
         box = JwtConfigBox.new(cfg)
-        @mutex.synchronize do
+        @mutex.write do
           @jwt_config = cfg
           @jwt_config_box.set(box, :release)
         end
@@ -353,7 +354,7 @@ module Querious
         key_bytes = key.to_slice
         key_hash_bytes = AuthProvider.hash_api_key(key).to_slice
 
-        plain_keys, hashed_keys = @mutex.synchronize do
+        plain_keys, hashed_keys = @mutex.read do
           {@api_keys.dup, @hashed_api_keys + @managed_api_keys}
         end
 

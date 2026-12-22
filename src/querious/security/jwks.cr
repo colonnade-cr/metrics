@@ -2,6 +2,7 @@ require "base64"
 require "http/client"
 require "json"
 require "openssl/lib_crypto"
+require "sync"
 require "uri"
 require "querious-engine"
 
@@ -420,7 +421,7 @@ module Querious
       getter refresh_interval : Time::Span
       getter min_unknown_kid_refresh_interval : Time::Span
 
-      @mutex = Mutex.new
+      @mutex = Sync::RWLock.new
       @static_keys = [] of JwksKey
       @remote_keys = [] of JwksKey
       @last_refresh : Time? = nil
@@ -438,7 +439,7 @@ module Querious
       end
 
       def add_key(key : JwksKey) : JwksKey
-        @mutex.synchronize do
+        @mutex.write do
           if kid = key.kid
             @static_keys.reject! { |k| k.kid == kid && k.alg == key.alg }
           end
@@ -456,7 +457,7 @@ module Querious
       # the dynamic key set with the supported RS256/ES256 verification keys.
       def load_jwks_json(json_str : String, now : Time = Time.utc) : Array(JwksKey)
         parsed = self.class.parse_jwks_json(json_str)
-        @mutex.synchronize do
+        @mutex.write do
           @remote_keys = parsed
           @last_refresh = now
         end
@@ -474,7 +475,7 @@ module Querious
       end
 
       def keys : Array(JwksKey)
-        @mutex.synchronize { @static_keys + @remote_keys }
+        @mutex.read { @static_keys + @remote_keys }
       end
 
       # Returns candidate keys matching `alg` (and `kid` if present), automatically
@@ -574,7 +575,7 @@ module Querious
       end
 
       private def filter_keys(alg : String, kid : String?) : Array(JwksKey)
-        @mutex.synchronize do
+        @mutex.read do
           all = @static_keys + @remote_keys
           if kid && !kid.empty?
             all.select { |k| k.alg == alg && k.kid == kid }
@@ -588,7 +589,7 @@ module Querious
         url = @jwks_url
         return unless url
 
-        needs_refresh = @mutex.synchronize do
+        needs_refresh = @mutex.read do
           last = @last_refresh
           last.nil? || (now - last) >= @refresh_interval
         end
@@ -599,7 +600,7 @@ module Querious
           load_jwks_json(body, now: now)
         rescue ex
           # Keep stale keys if we already have cached keys; propagate if never loaded
-          has_any = @mutex.synchronize { !@static_keys.empty? || !@remote_keys.empty? }
+          has_any = @mutex.read { !@static_keys.empty? || !@remote_keys.empty? }
           raise ex unless has_any
         end
       end
@@ -608,7 +609,7 @@ module Querious
         url = @jwks_url
         return false unless url
 
-        allowed = @mutex.synchronize do
+        allowed = @mutex.write do
           last_unk = @last_unknown_kid_refresh
           if last_unk.nil? || (now - last_unk) >= @min_unknown_kid_refresh_interval
             @last_unknown_kid_refresh = now

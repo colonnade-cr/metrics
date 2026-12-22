@@ -172,7 +172,7 @@ puts "Image         : #{PROMETHEUS_IMAGE}"
 STDOUT.flush
 
 runner = ValidationRunner.new
-pool = Querious::Columnar::MemoryPool.new
+pool = Arrow::MemoryPool.new
 session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
 sales_tbl : Querious::MemoryTable? = nil
 rules_engine : Querious::Rules::RulesEngine? = nil
@@ -219,22 +219,22 @@ begin
   runner.section("2. Real Querious::Session execution metrics + histogram via promtool check metrics") do
     registry = session.register_system_schema
 
-    sales_schema = Querious::Columnar::Schema.new([
-      Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-      Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
-      Querious::Columnar::Field.new("qty", Querious::Columnar::DataType.int64, nullable: false),
+    sales_schema = Arrow::Schema.new([
+      Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
+      Arrow::Field.new("qty", Arrow::DataType.int64, nullable: false),
     ])
 
-    b1 = Querious::Columnar::RecordBatch.new(sales_schema, [
-      Querious::Columnar::Utf8ViewArray.from_values(["east", "west", "east"], pool: pool),
-      Querious::Columnar::Float64Array.from_values([40.0, 120.0, 80.0], pool: pool),
-      Querious::Columnar::Int64Array.from_values([2_i64, 1_i64, 3_i64], pool: pool),
-    ] of Querious::Columnar::ColumnArray)
-    b2 = Querious::Columnar::RecordBatch.new(sales_schema, [
-      Querious::Columnar::Utf8ViewArray.from_values(["north", "west", "south"], pool: pool),
-      Querious::Columnar::Float64Array.from_values([15.0, 60.0, 50.0], pool: pool),
-      Querious::Columnar::Int64Array.from_values([1_i64, 2_i64, 2_i64], pool: pool),
-    ] of Querious::Columnar::ColumnArray)
+    b1 = Arrow::RecordBatch.new(sales_schema, [
+      Arrow::Utf8ViewArray.from_values(["east", "west", "east"], pool: pool),
+      Arrow::Float64Array.from_values([40.0, 120.0, 80.0], pool: pool),
+      Arrow::Int64Array.from_values([2_i64, 1_i64, 3_i64], pool: pool),
+    ] of Arrow::ColumnArray)
+    b2 = Arrow::RecordBatch.new(sales_schema, [
+      Arrow::Utf8ViewArray.from_values(["north", "west", "south"], pool: pool),
+      Arrow::Float64Array.from_values([15.0, 60.0, 50.0], pool: pool),
+      Arrow::Int64Array.from_values([1_i64, 2_i64, 2_i64], pool: pool),
+    ] of Arrow::ColumnArray)
 
     sales_tbl = session.register_batches("sales", sales_schema, [b1, b2])
 

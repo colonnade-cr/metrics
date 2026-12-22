@@ -1,6 +1,7 @@
 require "file_utils"
 require "json"
 require "random/secure"
+require "sync"
 require "querious-engine"
 require "./tenant_context"
 require "./auth_provider"
@@ -48,28 +49,28 @@ module Querious
     # Thread-safe in-memory control-plane backend with atomic versioned CAS
     # (default for tests and single-node setups).
     class MemoryControlPlaneBackend < ControlPlaneBackend
-      @mutex = Mutex.new
+      @mutex = Sync::RWLock.new
       @state : Bytes? = nil
       @version : Int64 = 0_i64
 
       def version : Int64
-        @mutex.synchronize { @version }
+        @mutex.read { @version }
       end
 
       def read_state : Bytes?
-        @mutex.synchronize { @state.try(&.dup) }
+        @mutex.read { @state.try(&.dup) }
       end
 
       def write_state(data : Bytes) : Nil
         copy = data.dup
-        @mutex.synchronize do
+        @mutex.write do
           @state = copy
           @version += 1_i64
         end
       end
 
       def read_state_versioned : {Int64, Bytes}?
-        @mutex.synchronize do
+        @mutex.read do
           if st = @state
             {@version, st.dup}
           else
@@ -80,7 +81,7 @@ module Querious
 
       def write_state_cas(expected_version : Int64, new_version : Int64, data : Bytes) : Bool
         copy = data.dup
-        @mutex.synchronize do
+        @mutex.write do
           return false if @version != expected_version
           @state = copy
           @version = new_version
@@ -94,7 +95,7 @@ module Querious
     class FileControlPlaneBackend < ControlPlaneBackend
       getter path : String
 
-      @mutex = Mutex.new
+      @mutex = Sync::RWLock.new
 
       def initialize(@path : String)
       end
@@ -104,7 +105,7 @@ module Querious
       end
 
       def read_state_versioned : {Int64, Bytes}?
-        @mutex.synchronize do
+        @mutex.read do
           return nil unless File.exists?(@path)
           with_file_lock(exclusive: false) do
             return nil unless File.exists?(@path)
@@ -116,7 +117,7 @@ module Querious
       end
 
       def write_state(data : Bytes) : Nil
-        @mutex.synchronize do
+        @mutex.write do
           with_file_lock(exclusive: true) do
             next_ver = read_version_unlocked + 1_i64
             atomic_write_file(@path, data)
@@ -126,7 +127,7 @@ module Querious
       end
 
       def write_state_cas(expected_version : Int64, new_version : Int64, data : Bytes) : Bool
-        @mutex.synchronize do
+        @mutex.write do
           with_file_lock(exclusive: true) do
             current_ver = File.exists?(@path) ? read_version_unlocked : 0_i64
             return false if current_ver != expected_version
@@ -340,7 +341,7 @@ module Querious
       getter audit_log : AuditLog?
       getter max_cas_retries : Int32
 
-      @mutex = Mutex.new
+      @mutex = Sync::RWLock.new
       @tenants = {} of String => TenantRecord
       @api_keys = {} of String => ManagedApiKey
       @version : Int64 = 0_i64
@@ -357,7 +358,7 @@ module Querious
 
       # Current committed optimistic CAS version observed by this store.
       def version : Int64
-        @mutex.synchronize { @version }
+        @mutex.read { @version }
       end
 
       # --- Tenant CRUD ---
@@ -408,11 +409,11 @@ module Querious
       end
 
       def get_tenant(tenant_id : String) : TenantRecord?
-        @mutex.synchronize { @tenants[tenant_id]? }
+        @mutex.read { @tenants[tenant_id]? }
       end
 
       def list_tenants(status : TenantStatus? = nil) : Array(TenantRecord)
-        @mutex.synchronize do
+        @mutex.read do
           list = if st = status
                    @tenants.values.select { |t| t.status == st }
                  else
@@ -518,7 +519,7 @@ module Querious
       end
 
       def tenant_retention(tenant_id : String) : Time::Span?
-        @mutex.synchronize do
+        @mutex.read do
           @tenants[tenant_id]?.try(&.retention)
         end
       end
@@ -585,7 +586,7 @@ module Querious
       end
 
       def list_api_keys(tenant_id : String? = nil) : Array(ManagedApiKey)
-        @mutex.synchronize do
+        @mutex.read do
           keys = if tid = tenant_id
                    @api_keys.values.select { |k| k.tenant_id == tid }
                  else
@@ -596,7 +597,7 @@ module Querious
       end
 
       def get_api_key(key_id : String) : ManagedApiKey?
-        @mutex.synchronize { @api_keys[key_id]? }
+        @mutex.read { @api_keys[key_id]? }
       end
 
       def revoke_api_key(key_id : String, actor : String = "system", now : Time = Time.utc) : ManagedApiKey
@@ -742,7 +743,7 @@ module Querious
       # Pushes active keys (excluding suspended tenants, revoked keys, and already-expired keys)
       # into `AuthProvider` and tenant quota overrides into `QuotaEnforcer`.
       def sync_to_runtime!(now : Time = Time.utc) : Nil
-        @mutex.synchronize do
+        @mutex.write do
           sync_to_runtime_unlocked!(now.to_utc)
         end
       end
@@ -751,7 +752,7 @@ module Querious
       # `AuthProvider` and `QuotaEnforcer` so cluster nodes converge without restarts.
       def reload!(now : Time = Time.utc) : Nil
         versioned = @backend.read_state_versioned
-        @mutex.synchronize do
+        @mutex.write do
           if versioned
             ver, raw = versioned
             if !raw.empty?
@@ -780,7 +781,7 @@ module Querious
       private def commit_cas(ts : Time, &block : Hash(String, TenantRecord), Hash(String, ManagedApiKey) -> {Bool, T}) : T forall T
         attempt = 0
         loop do
-          draft_tenants, draft_keys, expected_ver = @mutex.synchronize do
+          draft_tenants, draft_keys, expected_ver = @mutex.read do
             {@tenants.dup, @api_keys.dup, @version}
           end
 
@@ -797,7 +798,7 @@ module Querious
           payload = snapshot.to_json.to_slice
 
           if @backend.write_state_cas(expected_ver, next_ver, payload)
-            @mutex.synchronize do
+            @mutex.write do
               if next_ver > @version
                 @tenants = draft_tenants
                 @api_keys = draft_keys

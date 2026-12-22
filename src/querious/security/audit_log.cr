@@ -2,6 +2,7 @@ require "deque"
 require "digest/sha256"
 require "file_utils"
 require "json"
+require "sync"
 require "./fast_sha256"
 
 module Querious
@@ -58,7 +59,7 @@ module Querious
     class FileAuditSink < AuditSink
       getter path : String
 
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
       @file : File?
 
       def initialize(@path : String)
@@ -115,7 +116,7 @@ module Querious
       getter max_memory_entries : Int32
       getter sink : AuditSink?
 
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
       @seq : Int64
       @last_hash : String
       @entries = Deque(AuditEntry).new

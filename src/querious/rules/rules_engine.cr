@@ -1,6 +1,7 @@
 require "digest/sha256"
 require "http/client"
 require "json"
+require "sync"
 require "querious-engine"
 
 module Querious
@@ -384,13 +385,13 @@ module Querious
     class MaterializedTargetTable
       include TableProvider
 
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
 
-      @mutex = Mutex.new
-      @batches = [] of Columnar::RecordBatch
+      @mutex = Sync::RWLock.new
+      @batches = [] of Arrow::RecordBatch
       @max_batches : Int32
 
-      def initialize(@schema : Columnar::Schema, @max_batches : Int32 = 1024)
+      def initialize(@schema : Arrow::Schema, @max_batches : Int32 = 1024)
       end
 
       def boundedness : Boundedness
@@ -398,9 +399,9 @@ module Querious
       end
 
       # Appends `batches` (taking ownership of them) into this materialized table.
-      def append(batches : Array(Columnar::RecordBatch)) : Int64
+      def append(batches : Array(Arrow::RecordBatch)) : Int64
         rows = 0_i64
-        @mutex.synchronize do
+        @mutex.write do
           batches.each do |batch|
             if batch.empty?
               batch.release
@@ -418,7 +419,7 @@ module Querious
       end
 
       def batch_count : Int32
-        @mutex.synchronize { @batches.size }
+        @mutex.read { @batches.size }
       end
 
       def scan(
@@ -426,7 +427,7 @@ module Querious
         filters : Array(LogicalExpr),
         fetch : Int64?,
       ) : ExecutionPlan
-        snapshot = @mutex.synchronize { @batches.map(&.retain) }
+        snapshot = @mutex.read { @batches.map(&.retain) }
         RetainedSnapshotExec.new(@schema, snapshot, projection, fetch)
       end
 
@@ -436,19 +437,19 @@ module Querious
       # released when the stream finishes or closes.
       private class RetainedSnapshotExec < ExecutionPlan
         @inner : Physical::MemorySourceExec
-        @snapshot : Array(Columnar::RecordBatch)
+        @snapshot : Array(Arrow::RecordBatch)
         @transferred = Atomic(Bool).new(false)
 
         def initialize(
-          full_schema : Columnar::Schema,
-          @snapshot : Array(Columnar::RecordBatch),
+          full_schema : Arrow::Schema,
+          @snapshot : Array(Arrow::RecordBatch),
           projection : Array(Int32)?,
           fetch : Int64?,
         )
           @inner = Physical::MemorySourceExec.new(full_schema, @snapshot, projection, fetch, partitions: 1)
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           @inner.schema
         end
 
@@ -503,13 +504,13 @@ module Querious
 
       private class RetainedSnapshotStream < RecordBatchStream
         @inner : RecordBatchStream
-        @snapshot : Array(Columnar::RecordBatch)
+        @snapshot : Array(Arrow::RecordBatch)
         @closed = Atomic(Bool).new(false)
 
-        def initialize(@inner : RecordBatchStream, @snapshot : Array(Columnar::RecordBatch))
+        def initialize(@inner : RecordBatchStream, @snapshot : Array(Arrow::RecordBatch))
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           @inner.schema
         end
 
@@ -537,7 +538,7 @@ module Querious
       end
 
       def clear : Nil
-        @mutex.synchronize do
+        @mutex.write do
           @batches.each(&.release)
           @batches.clear
         end
@@ -563,9 +564,9 @@ module Querious
       PROTECTED_SIGNAL_TABLES = Set{"spans", "logs", "metrics", "datapoints", "series", "resources", "scopes"}
 
       getter session : Session
-      getter pool : Columnar::MemoryPool
+      getter pool : Arrow::MemoryPool
 
-      @mutex = Mutex.new
+      @mutex = Sync::RWLock.new
       @recording_rules = {} of {String, String} => RecordingRule
       @alert_rules = {} of {String, String} => AlertRule
       @silences = {} of {String, String} => Silence
@@ -578,13 +579,13 @@ module Querious
       @running = Atomic(Bool).new(false)
       @stop_channel : Channel(Nil)? = nil
 
-      @pool : Columnar::MemoryPool
+      @pool : Arrow::MemoryPool
 
       def initialize(
         @session : Session,
         sinks : Array(AlertSink) = [] of AlertSink,
         on_finding : Proc(AlertFinding, Nil)? = nil,
-        pool : Columnar::MemoryPool? = nil,
+        pool : Arrow::MemoryPool? = nil,
       )
         @pool = pool || @session.memory_pool
         sinks.each { |s| @sinks << s }
@@ -594,7 +595,7 @@ module Querious
       end
 
       def add_sink(sink : AlertSink) : Nil
-        @mutex.synchronize { @sinks << sink }
+        @mutex.write { @sinks << sink }
       end
 
       def on_finding(&block : AlertFinding -> Nil) : CallbackAlertSink
@@ -607,24 +608,24 @@ module Querious
         if PROTECTED_SIGNAL_TABLES.includes?(rule.target_table.strip.downcase)
           raise ArgumentError.new("RecordingRule target_table '#{rule.target_table}' cannot overwrite core signal table")
         end
-        @mutex.synchronize { @recording_rules[{rule.tenant_id, rule.name}] = rule }
+        @mutex.write { @recording_rules[{rule.tenant_id, rule.name}] = rule }
       end
 
       def remove_recording_rule(name : String, tenant_id : String = "default") : Bool
         key = {tenant_id, name}
-        @mutex.synchronize do
+        @mutex.write do
           @last_recording_eval.delete(key)
           !@recording_rules.delete(key).nil?
         end
       end
 
       def add_alert_rule(rule : AlertRule) : Nil
-        @mutex.synchronize { @alert_rules[{rule.tenant_id, rule.name}] = rule }
+        @mutex.write { @alert_rules[{rule.tenant_id, rule.name}] = rule }
       end
 
       def remove_alert_rule(name : String, tenant_id : String = "default") : Bool
         key = {tenant_id, name}
-        @mutex.synchronize do
+        @mutex.write do
           @last_alert_eval.delete(key)
           if fps = @rule_fingerprints.delete(key)
             fps.each { |fp| @alert_states.delete(fp) }
@@ -634,15 +635,15 @@ module Querious
       end
 
       def add_silence(silence : Silence) : Nil
-        @mutex.synchronize { @silences[{silence.tenant_id, silence.id}] = silence }
+        @mutex.write { @silences[{silence.tenant_id, silence.id}] = silence }
       end
 
       def remove_silence(id : String, tenant_id : String = "default") : Bool
-        @mutex.synchronize { !@silences.delete({tenant_id, id}).nil? }
+        @mutex.write { !@silences.delete({tenant_id, id}).nil? }
       end
 
       def silences(tenant_id : String? = nil) : Array(Silence)
-        @mutex.synchronize do
+        @mutex.read do
           if tid = tenant_id
             @silences.values.select { |s| s.tenant_id == tid }
           else
@@ -652,7 +653,7 @@ module Querious
       end
 
       def alert_rules(tenant_id : String? = nil) : Array(AlertRule)
-        @mutex.synchronize do
+        @mutex.read do
           if tid = tenant_id
             @alert_rules.values.select { |r| r.tenant_id == tid }
           else
@@ -662,7 +663,7 @@ module Querious
       end
 
       def recording_rules(tenant_id : String? = nil) : Array(RecordingRule)
-        @mutex.synchronize do
+        @mutex.read do
           if tid = tenant_id
             @recording_rules.values.select { |r| r.tenant_id == tid }
           else
@@ -672,7 +673,7 @@ module Querious
       end
 
       def active_alerts(tenant_id : String? = nil) : Array(AlertFinding)
-        @mutex.synchronize do
+        @mutex.read do
           @alert_states.values.select do |f|
             (f.state.pending? || f.state.firing?) && (tenant_id.nil? || f.tenant_id == tenant_id)
           end
@@ -680,7 +681,7 @@ module Querious
       end
 
       def all_alert_states(tenant_id : String? = nil) : Array(AlertFinding)
-        @mutex.synchronize do
+        @mutex.read do
           if tid = tenant_id
             @alert_states.values.select { |f| f.tenant_id == tid }
           else
@@ -690,11 +691,11 @@ module Querious
       end
 
       def materialized_table(target_table : String, tenant_id : String = "default") : MaterializedTargetTable?
-        @mutex.synchronize { @materialized_tables[{tenant_id, target_table}]? }
+        @mutex.read { @materialized_tables[{tenant_id, target_table}]? }
       end
 
       def alert_state(fingerprint : String) : AlertFinding?
-        @mutex.synchronize { @alert_states[fingerprint]? }
+        @mutex.read { @alert_states[fingerprint]? }
       end
 
       def running? : Bool
@@ -736,7 +737,7 @@ module Querious
       # Stops the scheduler and releases all off-GC batches owned by materialized target tables.
       def close : Nil
         stop
-        @mutex.synchronize do
+        @mutex.write do
           @materialized_tables.each_value(&.close)
           @materialized_tables.clear
         end
@@ -744,7 +745,7 @@ module Querious
 
       # Evaluates every enabled rule whose `interval` has elapsed since its last run.
       def evaluate_due(at : Time = Time.utc) : Nil
-        rec_rules = @mutex.synchronize do
+        rec_rules = @mutex.read do
           @recording_rules.values.select do |r|
             next false unless r.enabled?
             last = @last_recording_eval[{r.tenant_id, r.name}]?
@@ -756,7 +757,7 @@ module Querious
           evaluate_recording_rule(rule, at)
         end
 
-        al_rules = @mutex.synchronize do
+        al_rules = @mutex.read do
           @alert_rules.values.select do |r|
             next false unless r.enabled?
             last = @last_alert_eval[{r.tenant_id, r.name}]?
@@ -771,10 +772,10 @@ module Querious
 
       # Evaluates all enabled recording and alerting rules immediately.
       def evaluate_all(at : Time = Time.utc) : Nil
-        rec_rules = @mutex.synchronize { @recording_rules.values.select(&.enabled?) }
+        rec_rules = @mutex.read { @recording_rules.values.select(&.enabled?) }
         rec_rules.each { |r| evaluate_recording_rule(r, at) }
 
-        al_rules = @mutex.synchronize { @alert_rules.values.select(&.enabled?) }
+        al_rules = @mutex.read { @alert_rules.values.select(&.enabled?) }
         al_rules.each { |r| evaluate_alert_rule(r, at) }
       end
 
@@ -786,7 +787,7 @@ module Querious
         end
 
         batches = @session.collect(@session.sql(rule.sql))
-        @mutex.synchronize { @last_recording_eval[{rule.tenant_id, rule.name}] = at }
+        @mutex.write { @last_recording_eval[{rule.tenant_id, rule.name}] = at }
 
         if batches.empty?
           return 0_i64
@@ -795,7 +796,7 @@ module Querious
         table_key = {rule.tenant_id, rule.target_table}
         registered_name = rule.tenant_id == "default" ? rule.target_table : "#{rule.tenant_id}__#{rule.target_table}"
         schema = batches[0].schema
-        target = @mutex.synchronize do
+        target = @mutex.read { @materialized_tables[table_key]? } || @mutex.write do
           existing = @materialized_tables[table_key]?
           unless existing
             existing = MaterializedTargetTable.new(schema)
@@ -817,7 +818,7 @@ module Querious
       def evaluate_alert_rule(rule : AlertRule, at : Time = Time.utc) : Array(AlertFinding)
         rows = execute_sql_rows(rule.sql)
         rule_key = {rule.tenant_id, rule.name}
-        @mutex.synchronize { @last_alert_eval[rule_key] = at }
+        @mutex.write { @last_alert_eval[rule_key] = at }
 
         matched_rows = [] of {Hash(String, JSON::Any), Float64?}
         rows.each do |row|
@@ -856,7 +857,7 @@ module Querious
         to_notify = [] of AlertFinding
         rule_results = [] of AlertFinding
 
-        @mutex.synchronize do
+        @mutex.write do
           known_fps = @rule_fingerprints[rule_key] ||= Set(String).new
 
           # 1. Process currently triggered fingerprints
@@ -998,7 +999,7 @@ module Querious
           resolved_fps.each { |fp| known_fps.delete(fp) }
         end
 
-        sinks = @mutex.synchronize { @sinks.dup }
+        sinks = @mutex.read { @sinks.dup }
         to_notify.each do |finding|
           sinks.each do |sink|
             sink.send(finding)
@@ -1066,7 +1067,7 @@ module Querious
         rows
       end
 
-      private def each_logical_row(batch : Columnar::RecordBatch, & : Int32 ->) : Nil
+      private def each_logical_row(batch : Arrow::RecordBatch, & : Int32 ->) : Nil
         if sel = batch.selection
           sel_ptr = sel.indices_ptr
           sel.length.times { |k| yield sel_ptr[k].to_i32 }
@@ -1075,23 +1076,23 @@ module Querious
         end
       end
 
-      private def read_cell(col : Columnar::ColumnArray, r : Int32) : JSON::Any
+      private def read_cell(col : Arrow::ColumnArray, r : Int32) : JSON::Any
         return JSON::Any.new(nil) if col.null?(r)
         case col
-        when Columnar::Int8Array    then JSON::Any.new(col.raw_value(r).to_i64)
-        when Columnar::Int16Array   then JSON::Any.new(col.raw_value(r).to_i64)
-        when Columnar::Int32Array   then JSON::Any.new(col.raw_value(r).to_i64)
-        when Columnar::Int64Array   then JSON::Any.new(col.raw_value(r))
-        when Columnar::UInt8Array   then JSON::Any.new(col.raw_value(r).to_i64)
-        when Columnar::UInt16Array  then JSON::Any.new(col.raw_value(r).to_i64)
-        when Columnar::UInt32Array  then JSON::Any.new(col.raw_value(r).to_i64)
-        when Columnar::UInt64Array  then JSON::Any.new(col.raw_value(r).to_i64)
-        when Columnar::Float32Array then JSON::Any.new(col.raw_value(r).to_f64)
-        when Columnar::Float64Array then JSON::Any.new(col.raw_value(r))
-        when Columnar::BooleanArray then JSON::Any.new(col.raw_value(r))
-        when Columnar::Utf8ViewArray
+        when Arrow::Int8Array    then JSON::Any.new(col.raw_value(r).to_i64)
+        when Arrow::Int16Array   then JSON::Any.new(col.raw_value(r).to_i64)
+        when Arrow::Int32Array   then JSON::Any.new(col.raw_value(r).to_i64)
+        when Arrow::Int64Array   then JSON::Any.new(col.raw_value(r))
+        when Arrow::UInt8Array   then JSON::Any.new(col.raw_value(r).to_i64)
+        when Arrow::UInt16Array  then JSON::Any.new(col.raw_value(r).to_i64)
+        when Arrow::UInt32Array  then JSON::Any.new(col.raw_value(r).to_i64)
+        when Arrow::UInt64Array  then JSON::Any.new(col.raw_value(r).to_i64)
+        when Arrow::Float32Array then JSON::Any.new(col.raw_value(r).to_f64)
+        when Arrow::Float64Array then JSON::Any.new(col.raw_value(r))
+        when Arrow::BooleanArray then JSON::Any.new(col.raw_value(r))
+        when Arrow::Utf8ViewArray
           JSON::Any.new(String.new(col.raw_bytes(r)))
-        when Columnar::ConstantArray
+        when Arrow::ConstantArray
           read_cell(col.value, 0)
         else
           JSON::Any.new(col.to_s)

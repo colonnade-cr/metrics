@@ -18,19 +18,19 @@ module Querious
     # zero-copy projection and fetch limits deterministically.
     class VirtualTableExec < ExecutionPlan
       getter table_name : String
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter projection : Array(Int32)?
       getter fetch : Int64?
 
-      @full_schema : Columnar::Schema
-      @materialize : Proc(Columnar::MemoryPool, Columnar::RecordBatch?)
+      @full_schema : Arrow::Schema
+      @materialize : Proc(Arrow::MemoryPool, Arrow::RecordBatch?)
 
       def initialize(
         @table_name : String,
-        @full_schema : Columnar::Schema,
+        @full_schema : Arrow::Schema,
         @projection : Array(Int32)? = nil,
         @fetch : Int64? = nil,
-        &block : Columnar::MemoryPool -> Columnar::RecordBatch?
+        &block : Arrow::MemoryPool -> Arrow::RecordBatch?
       )
         @materialize = block
         @schema = if proj = @projection
@@ -65,12 +65,12 @@ module Querious
       end
 
       private class VirtualTableStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
         @projection : Array(Int32)?
         @fetch : Int64?
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @cancellation : CancellationToken
-        @materialize : Proc(Columnar::MemoryPool, Columnar::RecordBatch?)
+        @materialize : Proc(Arrow::MemoryPool, Arrow::RecordBatch?)
         @state = 0
 
         def initialize(@schema, @projection, @fetch, @pool, @cancellation, @materialize)
@@ -138,12 +138,12 @@ module Querious
     class SystemTablesTable
       include TableProvider
 
-      SCHEMA = Columnar::Schema.new([
-        Columnar::Field.new("catalog_name", Columnar::DataType.utf8_view, nullable: false),
-        Columnar::Field.new("schema_name", Columnar::DataType.utf8_view, nullable: false),
-        Columnar::Field.new("table_name", Columnar::DataType.utf8_view, nullable: false),
-        Columnar::Field.new("boundedness", Columnar::DataType.utf8_view, nullable: false),
-        Columnar::Field.new("column_count", Columnar::DataType.int32, nullable: false),
+      SCHEMA = Arrow::Schema.new([
+        Arrow::Field.new("catalog_name", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("schema_name", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("table_name", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("boundedness", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("column_count", Arrow::DataType.int32, nullable: false),
       ])
 
       @session : Session
@@ -151,7 +151,7 @@ module Querious
       def initialize(@session : Session)
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         SCHEMA
       end
 
@@ -183,14 +183,14 @@ module Querious
 
           rows.sort_by! { |r| {r[0], r[1], r[2]} }
 
-          cols = Array(Columnar::ColumnArray).new(5)
+          cols = Array(Arrow::ColumnArray).new(5)
           begin
-            cols << Columnar::Utf8ViewArray.from_values(rows.map(&.[0]), pool: pool)
-            cols << Columnar::Utf8ViewArray.from_values(rows.map(&.[1]), pool: pool)
-            cols << Columnar::Utf8ViewArray.from_values(rows.map(&.[2]), pool: pool)
-            cols << Columnar::Utf8ViewArray.from_values(rows.map(&.[3]), pool: pool)
-            cols << Columnar::Int32Array.from_values(rows.map(&.[4]), pool: pool)
-            Columnar::RecordBatch.new(SCHEMA, cols)
+            cols << Arrow::Utf8ViewArray.from_values(rows.map(&.[0]), pool: pool)
+            cols << Arrow::Utf8ViewArray.from_values(rows.map(&.[1]), pool: pool)
+            cols << Arrow::Utf8ViewArray.from_values(rows.map(&.[2]), pool: pool)
+            cols << Arrow::Utf8ViewArray.from_values(rows.map(&.[3]), pool: pool)
+            cols << Arrow::Int32Array.from_values(rows.map(&.[4]), pool: pool)
+            Arrow::RecordBatch.new(SCHEMA, cols)
           rescue ex
             cols.each(&.release)
             raise ex
@@ -204,13 +204,13 @@ module Querious
     class SystemQueriesTable
       include TableProvider
 
-      SCHEMA = Columnar::Schema.new([
-        Columnar::Field.new("query_id", Columnar::DataType.utf8_view, nullable: false),
-        Columnar::Field.new("sql", Columnar::DataType.utf8_view, nullable: false),
-        Columnar::Field.new("state", Columnar::DataType.utf8_view, nullable: false),
-        Columnar::Field.new("duration_ns", Columnar::DataType.int64, nullable: false),
-        Columnar::Field.new("output_rows", Columnar::DataType.int64, nullable: false),
-        Columnar::Field.new("peak_memory_bytes", Columnar::DataType.int64, nullable: false),
+      SCHEMA = Arrow::Schema.new([
+        Arrow::Field.new("query_id", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("sql", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("state", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("duration_ns", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("output_rows", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("peak_memory_bytes", Arrow::DataType.int64, nullable: false),
       ])
 
       @registry : QueryRegistry
@@ -218,7 +218,7 @@ module Querious
       def initialize(@registry : QueryRegistry)
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         SCHEMA
       end
 
@@ -236,15 +236,15 @@ module Querious
           records = registry.queries
           next nil if records.empty?
 
-          cols = Array(Columnar::ColumnArray).new(6)
+          cols = Array(Arrow::ColumnArray).new(6)
           begin
-            cols << Columnar::Utf8ViewArray.from_values(records.map(&.query_id), pool: pool)
-            cols << Columnar::Utf8ViewArray.from_values(records.map(&.sql), pool: pool)
-            cols << Columnar::Utf8ViewArray.from_values(records.map(&.state), pool: pool)
-            cols << Columnar::Int64Array.from_values(records.map(&.duration_ns), pool: pool)
-            cols << Columnar::Int64Array.from_values(records.map(&.output_rows), pool: pool)
-            cols << Columnar::Int64Array.from_values(records.map(&.peak_memory_bytes), pool: pool)
-            Columnar::RecordBatch.new(SCHEMA, cols)
+            cols << Arrow::Utf8ViewArray.from_values(records.map(&.query_id), pool: pool)
+            cols << Arrow::Utf8ViewArray.from_values(records.map(&.sql), pool: pool)
+            cols << Arrow::Utf8ViewArray.from_values(records.map(&.state), pool: pool)
+            cols << Arrow::Int64Array.from_values(records.map(&.duration_ns), pool: pool)
+            cols << Arrow::Int64Array.from_values(records.map(&.output_rows), pool: pool)
+            cols << Arrow::Int64Array.from_values(records.map(&.peak_memory_bytes), pool: pool)
+            Arrow::RecordBatch.new(SCHEMA, cols)
           rescue ex
             cols.each(&.release)
             raise ex
@@ -258,13 +258,13 @@ module Querious
     class SystemMetricsTable
       include TableProvider
 
-      SCHEMA = Columnar::Schema.new([
-        Columnar::Field.new("query_id", Columnar::DataType.utf8_view, nullable: false),
-        Columnar::Field.new("operator_name", Columnar::DataType.utf8_view, nullable: false),
-        Columnar::Field.new("output_rows", Columnar::DataType.int64, nullable: false),
-        Columnar::Field.new("output_batches", Columnar::DataType.int64, nullable: false),
-        Columnar::Field.new("elapsed_compute_ns", Columnar::DataType.int64, nullable: false),
-        Columnar::Field.new("peak_memory_bytes", Columnar::DataType.int64, nullable: false),
+      SCHEMA = Arrow::Schema.new([
+        Arrow::Field.new("query_id", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("operator_name", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("output_rows", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("output_batches", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("elapsed_compute_ns", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("peak_memory_bytes", Arrow::DataType.int64, nullable: false),
       ])
 
       @registry : QueryRegistry
@@ -272,7 +272,7 @@ module Querious
       def initialize(@registry : QueryRegistry)
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         SCHEMA
       end
 
@@ -290,15 +290,15 @@ module Querious
           entries = registry.all_snapshots
           next nil if entries.empty?
 
-          cols = Array(Columnar::ColumnArray).new(6)
+          cols = Array(Arrow::ColumnArray).new(6)
           begin
-            cols << Columnar::Utf8ViewArray.from_values(entries.map(&.[0]), pool: pool)
-            cols << Columnar::Utf8ViewArray.from_values(entries.map(&.[1].operator_name), pool: pool)
-            cols << Columnar::Int64Array.from_values(entries.map(&.[1].output_rows), pool: pool)
-            cols << Columnar::Int64Array.from_values(entries.map(&.[1].output_batches), pool: pool)
-            cols << Columnar::Int64Array.from_values(entries.map(&.[1].elapsed_compute_ns), pool: pool)
-            cols << Columnar::Int64Array.from_values(entries.map(&.[1].peak_memory_bytes), pool: pool)
-            Columnar::RecordBatch.new(SCHEMA, cols)
+            cols << Arrow::Utf8ViewArray.from_values(entries.map(&.[0]), pool: pool)
+            cols << Arrow::Utf8ViewArray.from_values(entries.map(&.[1].operator_name), pool: pool)
+            cols << Arrow::Int64Array.from_values(entries.map(&.[1].output_rows), pool: pool)
+            cols << Arrow::Int64Array.from_values(entries.map(&.[1].output_batches), pool: pool)
+            cols << Arrow::Int64Array.from_values(entries.map(&.[1].elapsed_compute_ns), pool: pool)
+            cols << Arrow::Int64Array.from_values(entries.map(&.[1].peak_memory_bytes), pool: pool)
+            Arrow::RecordBatch.new(SCHEMA, cols)
           rescue ex
             cols.each(&.release)
             raise ex

@@ -1,24 +1,24 @@
 require "http/server"
 require "./spec_helper"
 
-private def make_service_metrics_session(pool : Querious::Columnar::MemoryPool, err_rate : Float64) : {Querious::Session, Querious::Columnar::RecordBatch}
+private def make_service_metrics_session(pool : Arrow::MemoryPool, err_rate : Float64) : {Querious::Session, Arrow::RecordBatch}
   session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-  schema = Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("service", Querious::Columnar::DataType.utf8_view, nullable: false),
-    Querious::Columnar::Field.new("error_rate", Querious::Columnar::DataType.float64, nullable: false),
+  schema = Arrow::Schema.new([
+    Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("error_rate", Arrow::DataType.float64, nullable: false),
   ])
   cols = [
-    Querious::Columnar::Utf8ViewArray.from_values(["checkout", "auth"], pool: pool).as(Querious::Columnar::ColumnArray),
-    Querious::Columnar::Float64Array.from_values([err_rate, 0.01], pool: pool).as(Querious::Columnar::ColumnArray),
+    Arrow::Utf8ViewArray.from_values(["checkout", "auth"], pool: pool).as(Arrow::ColumnArray),
+    Arrow::Float64Array.from_values([err_rate, 0.01], pool: pool).as(Arrow::ColumnArray),
   ]
-  batch = Querious::Columnar::RecordBatch.new(schema, cols)
+  batch = Arrow::RecordBatch.new(schema, cols)
   session.register_batches("service_health", schema, [batch])
   {session, batch}
 end
 
 describe Querious::Rules do
   it "evaluates RecordingRules and materializes results into a queryable target table" do
-    pool = Querious::Columnar::MemoryPool.new
+    pool = Arrow::MemoryPool.new
     session, batch = make_service_metrics_session(pool, 0.15)
     engine = Querious::Rules::RulesEngine.new(session, pool: pool)
 
@@ -38,7 +38,7 @@ describe Querious::Rules do
       out_batches = session.collect(session.sql("SELECT service, error_rate FROM recorded_high_errors"))
       begin
         out_batches.sum(&.row_count).should eq(1)
-        String.new(out_batches[0][0].as(Querious::Columnar::Utf8ViewArray).raw_bytes(0)).should eq("checkout")
+        String.new(out_batches[0][0].as(Arrow::Utf8ViewArray).raw_bytes(0)).should eq("checkout")
       ensure
         out_batches.each(&.release)
       end
@@ -50,7 +50,7 @@ describe Querious::Rules do
   end
 
   it "drives AlertRule Pending -> Firing -> Resolved state machine with fingerprint dedup, silences, and Webhook/Slack/Callback sinks" do
-    pool = Querious::Columnar::MemoryPool.new
+    pool = Arrow::MemoryPool.new
     session, batch = make_service_metrics_session(pool, 0.25)
 
     received_findings = [] of Querious::Rules::AlertFinding
@@ -115,10 +115,10 @@ describe Querious::Rules do
 
       # Replace table with healthy values -> transitions to Resolved and notifies sinks
       batch2_cols = [
-        Querious::Columnar::Utf8ViewArray.from_values(["checkout", "auth"], pool: pool).as(Querious::Columnar::ColumnArray),
-        Querious::Columnar::Float64Array.from_values([0.01, 0.01], pool: pool).as(Querious::Columnar::ColumnArray),
+        Arrow::Utf8ViewArray.from_values(["checkout", "auth"], pool: pool).as(Arrow::ColumnArray),
+        Arrow::Float64Array.from_values([0.01, 0.01], pool: pool).as(Arrow::ColumnArray),
       ]
-      batch2 = Querious::Columnar::RecordBatch.new(batch.schema, batch2_cols)
+      batch2 = Arrow::RecordBatch.new(batch.schema, batch2_cols)
       session.register_batches("service_health", batch.schema, [batch2])
       begin
         res5 = engine.evaluate_alert_rule(rule, at: t0 + 90.seconds)
@@ -162,16 +162,16 @@ describe Querious::Rules do
 
   it "retains MaterializedTargetTable snapshots safely under concurrent append eviction with zero leaks" do
     with_checked_pool do |pool|
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("msg", Querious::Columnar::DataType.utf8_view, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("msg", Arrow::DataType.utf8_view, nullable: false),
       ])
 
       make_batch = ->(base : Int64) do
-        Querious::Columnar::RecordBatch.new(schema, [
-          Querious::Columnar::Int64Array.from_values([base, base + 1_i64], pool: pool),
-          Querious::Columnar::Utf8ViewArray.from_values(["payload-long-string-#{base}", "payload-long-string-#{base + 1}"], pool: pool),
-        ] of Querious::Columnar::ColumnArray)
+        Arrow::RecordBatch.new(schema, [
+          Arrow::Int64Array.from_values([base, base + 1_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["payload-long-string-#{base}", "payload-long-string-#{base + 1}"], pool: pool),
+        ] of Arrow::ColumnArray)
       end
 
       table = Querious::Rules::MaterializedTargetTable.new(schema, max_batches: 2)
@@ -194,8 +194,8 @@ describe Querious::Rules do
         stream.each_batch do |b|
           # Evict again while mid-stream!
           table.append([make_batch.call(400_i64)])
-          ids = b["id"].as(Querious::Columnar::Int64Array)
-          msgs = b["msg"].as(Querious::Columnar::Utf8ViewArray)
+          ids = b["id"].as(Arrow::Int64Array)
+          msgs = b["msg"].as(Arrow::Utf8ViewArray)
           b.row_count.times do |i|
             seen_ids << ids[i].not_nil!
             seen_msgs << msgs[i].not_nil!
@@ -210,7 +210,7 @@ describe Querious::Rules do
         early_plan = table.scan(nil, [] of Querious::LogicalExpr, nil)
         early_stream = early_plan.execute(0, ctx)
         first_msg = early_stream.next_message
-        first_msg.as(Querious::Columnar::RecordBatch).release
+        first_msg.as(Arrow::RecordBatch).release
         early_stream.close
 
         # 3. Concurrent writers (constantly evicting) + concurrent readers (scanning)
@@ -230,8 +230,8 @@ describe Querious::Rules do
               p = table.scan(nil, [] of Querious::LogicalExpr, nil)
               s = p.execute(0, ctx)
               s.each_batch do |b|
-                b["id"].as(Querious::Columnar::Int64Array).length.should eq(2)
-                b["msg"].as(Querious::Columnar::Utf8ViewArray)[0].not_nil!.starts_with?("payload-long-string-").should be_true
+                b["id"].as(Arrow::Int64Array).length.should eq(2)
+                b["msg"].as(Arrow::Utf8ViewArray)[0].not_nil!.starts_with?("payload-long-string-").should be_true
                 b.release
               end
               Fiber.yield

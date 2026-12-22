@@ -24,7 +24,7 @@ module Querious
 
     # Executes `sql` with per-operator metrics instrumentation and returns the
     # materialized `RecordBatch`es alongside the formatted `EXPLAIN ANALYZE` tree.
-    def explain_analyze(sql : String) : {Array(Columnar::RecordBatch), String}
+    def explain_analyze(sql : String) : {Array(Arrow::RecordBatch), String}
       phys = create_physical_plan(sql(sql))
       exec_plan = phys.output_partitions > 1 ? Physical::CoalescePartitionsExec.new(phys) : phys
       instrumented = Metrics::InstrumentedExec.wrap(exec_plan)

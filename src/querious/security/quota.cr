@@ -1,5 +1,6 @@
 require "json"
 require "set"
+require "sync"
 require "querious-engine"
 
 module Querious
@@ -169,7 +170,7 @@ module Querious
 
       getter default_config : QuotaConfig
 
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
       @cluster_node_count = Atomic(Int32).new(1)
       @tenant_configs = {} of String => QuotaConfig
       @states = {} of String => TenantState

@@ -1,4 +1,5 @@
 require "json"
+require "sync"
 
 module Querious
   module Security
@@ -98,7 +99,7 @@ module Querious
         end
       end
 
-      @mutex = Mutex.new
+      @mutex = Sync::RWLock.new
       @tenants = {} of String => TenantCounters
 
       def record_ingest(
@@ -129,12 +130,12 @@ module Querious
       end
 
       def snapshot(tenant_id : String) : TenantUsageSnapshot
-        counters = @mutex.synchronize { @tenants[tenant_id]? }
+        counters = @mutex.read { @tenants[tenant_id]? }
         counters ? counters.snapshot(tenant_id) : TenantUsageSnapshot.new(tenant_id)
       end
 
       def snapshots : Array(TenantUsageSnapshot)
-        pairs = @mutex.synchronize { @tenants.to_a }
+        pairs = @mutex.read { @tenants.to_a }
         pairs.sort_by!(&.[0])
         pairs.map { |(tid, c)| c.snapshot(tid) }
       end
@@ -213,7 +214,10 @@ module Querious
       end
 
       private def counters_for(tenant_id : String) : TenantCounters
-        @mutex.synchronize do
+        if existing = @mutex.read { @tenants[tenant_id]? }
+          return existing
+        end
+        @mutex.write do
           @tenants[tenant_id] ||= TenantCounters.new
         end
       end

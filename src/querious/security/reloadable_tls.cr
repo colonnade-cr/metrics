@@ -1,5 +1,7 @@
+require "atomic"
 require "openssl"
 require "socket"
+require "sync"
 
 module Querious
   module Security
@@ -19,7 +21,7 @@ module Querious
       getter poll_interval : Time::Span
       getter? check_mtime_on_access : Bool
 
-      @mutex = Mutex.new
+      @mutex = Sync::RWLock.new
       @context : OpenSSL::SSL::Context::Server
       @cert_mtime : Time
       @key_mtime : Time
@@ -31,7 +33,7 @@ module Querious
       @on_error : Proc(Exception, Nil)?
 
       @watching = Atomic(Bool).new(false)
-      @watch_mutex = Mutex.new
+      @watch_mutex = Sync::Mutex.new
       @stop_ch : Channel(Nil)? = nil
       @done_ch : Channel(Nil)? = nil
 
@@ -56,27 +58,27 @@ module Querious
       end
 
       def on_reload=(cb : Proc(OpenSSL::SSL::Context::Server, Nil)?) : Nil
-        @mutex.synchronize { @on_reload = cb }
+        @mutex.write { @on_reload = cb }
       end
 
       def on_error=(cb : Proc(Exception, Nil)?) : Nil
-        @mutex.synchronize { @on_error = cb }
+        @mutex.write { @on_error = cb }
       end
 
       def cert_mtime : Time
-        @mutex.synchronize { @cert_mtime }
+        @mutex.read { @cert_mtime }
       end
 
       def key_mtime : Time
-        @mutex.synchronize { @key_mtime }
+        @mutex.read { @key_mtime }
       end
 
       def reload_count : Int64
-        @mutex.synchronize { @reload_count }
+        @mutex.read { @reload_count }
       end
 
       def last_reloaded_at : Time
-        @mutex.synchronize { @last_reloaded_at }
+        @mutex.read { @last_reloaded_at }
       end
 
       def watching? : Bool
@@ -91,11 +93,11 @@ module Querious
           begin
             reload_if_changed!
           rescue ex
-            err_cb = @mutex.synchronize { @on_error }
+            err_cb = @mutex.read { @on_error }
             err_cb.try(&.call(ex))
           end
         end
-        @mutex.synchronize { @context }
+        @mutex.read { @context }
       end
 
       # Unconditionally builds a fresh `OpenSSL::SSL::Context::Server` from
@@ -107,7 +109,7 @@ module Querious
         key_info = File.info(@key_path)
         new_ctx = build_context
 
-        cb = @mutex.synchronize do
+        cb = @mutex.write do
           @context = new_ctx
           @cert_mtime = cert_info.modification_time
           @key_mtime = key_info.modification_time
@@ -130,7 +132,7 @@ module Querious
         key_info = File.info?(@key_path)
         return false unless cert_info && key_info
 
-        changed = @mutex.synchronize do
+        changed = @mutex.read do
           cert_info.modification_time != @cert_mtime ||
             key_info.modification_time != @key_mtime ||
             cert_info.size.to_i64 != @cert_size ||
@@ -164,7 +166,7 @@ module Querious
                   begin
                     reload_if_changed!
                   rescue ex
-                    err_cb = @mutex.synchronize { @on_error }
+                    err_cb = @mutex.read { @on_error }
                     err_cb.try(&.call(ex))
                   end
                 end
@@ -234,17 +236,17 @@ module Querious
       getter? closed : Bool = false
       property start_immediately : Bool = true
 
-      @mutex = Mutex.new
-      @context : OpenSSL::SSL::Context::Server
+      @context : Atomic(OpenSSL::SSL::Context::Server)
       @context_provider : Proc(OpenSSL::SSL::Context::Server)?
 
       def initialize(
         @wrapped : ::Socket::Server,
-        @context : OpenSSL::SSL::Context::Server,
+        context : OpenSSL::SSL::Context::Server,
         @sync_close : Bool = true,
         @start_immediately : Bool = true,
         @context_provider : Proc(OpenSSL::SSL::Context::Server)? = nil,
       )
+        @context = Atomic(OpenSSL::SSL::Context::Server).new(context)
       end
 
       def self.new(
@@ -266,12 +268,13 @@ module Querious
         if provider = @context_provider
           provider.call
         else
-          @mutex.synchronize { @context }
+          @context.get(:acquire)
         end
       end
 
       def context=(ctx : OpenSSL::SSL::Context::Server) : OpenSSL::SSL::Context::Server
-        @mutex.synchronize { @context = ctx }
+        @context.set(ctx, :release)
+        ctx
       end
 
       def accept : OpenSSL::SSL::Socket::Server
