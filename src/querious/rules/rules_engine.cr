@@ -329,8 +329,8 @@ module Querious
       abstract def send(finding : AlertFinding) : Nil
     end
 
-    # In-process callback sink so consumers (such as Sequins's Proactive Assistant)
-    # can subscribe directly to alert state transitions without network hops.
+    # In-process callback sink so downstream consumers can subscribe directly
+    # to alert state transitions without network hops.
     class CallbackAlertSink < AlertSink
       @callback : Proc(AlertFinding, Nil)
 

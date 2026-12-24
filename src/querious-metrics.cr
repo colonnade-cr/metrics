@@ -12,6 +12,56 @@ require "./querious/security/reloadable_tls"
 require "./querious/rules/rules_engine"
 
 module Querious
+  # Per-operator execution metrics, `EXPLAIN ANALYZE` instrumentation,
+  # `QueryRegistry`, and virtual `system.tables` / `system.queries` /
+  # `system.metrics` introspection tables for Querious.
+  #
+  # ```
+  # require "querious-metrics"
+  #
+  # session = Querious::Session.new
+  # registry = session.register_system_schema
+  #
+  # batches, tree, record = registry.execute_with_metrics(
+  #   session,
+  #   "SELECT table_name FROM system.tables",
+  # )
+  # puts tree
+  # batches.each(&.release)
+  # ```
+  module Metrics
+  end
+
+  # Multi-tenant authentication, RBAC, OIDC/JWKS JWT verification, token-bucket
+  # quotas, usage metering, tamper-evident hash-chained audit logging, CAS
+  # control-plane storage, and zero-downtime TLS certificate hot-reload.
+  #
+  # ```
+  # auth = Querious::Security::AuthProvider.new
+  # auth.add_api_key("secret-key", tenant_id: "acme", roles: [Querious::Security::Role::Query])
+  # ctx = auth.authenticate_api_key("secret-key")
+  # ```
+  module Security
+  end
+
+  # Continuous SQL recording rules and threshold/row-count alerting engine with
+  # `Pending -> Firing -> Resolved` hysteresis, silences, and webhook/callback sinks.
+  #
+  # ```
+  # engine = Querious::Rules::RulesEngine.new(session)
+  # engine.add_alert_rule(
+  #   Querious::Rules::AlertRule.new(
+  #     name: "high_errors",
+  #     sql: "SELECT COUNT(*) AS errs FROM logs WHERE level = 'ERROR'",
+  #     condition: Querious::Rules::AlertCondition.threshold("errs", Querious::Rules::ComparisonOp::GreaterThan, 10.0),
+  #   )
+  # )
+  # engine.evaluate_all
+  # engine.close
+  # ```
+  module Rules
+  end
+
   class Session
     # Registers the virtual `system` schema (`system.tables`, `system.queries`,
     # `system.metrics`) backed by `registry`.

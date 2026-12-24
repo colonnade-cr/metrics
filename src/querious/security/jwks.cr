@@ -8,9 +8,7 @@ require "querious-engine"
 
 module Querious
   module Security
-    # Portable OpenSSL 1.1 / 3.x / 4.x EVP bindings resolved dynamically via `dlsym`
-    # so they never collide with third-party `LibCrypto` C-symbol redeclarations
-    # (such as `openssl_ext`'s `EvpPKey*` signatures) regardless of require order.
+    # :nodoc:
     module LibCryptoJwks
       alias EVP_PKEY = Void*
       alias EVP_PKEY_CTX = Void*
@@ -18,6 +16,7 @@ module Querious
       alias EVP_MD_CTX = LibCrypto::EVP_MD_CTX
       alias BIO = LibCrypto::Bio*
 
+      # :nodoc:
       {% if flag?(:linux) %}
         @[Link("dl")]
       {% end %}
@@ -416,6 +415,15 @@ module Querious
     # Thread-safe OIDC / JWKS public-key provider supporting static PEM keys,
     # static JWKS JSON payloads, and auto-refreshing HTTP/HTTPS JWKS endpoints
     # with rate-limited unknown-`kid` refresh for seamless key rotation.
+    #
+    # ```
+    # jwks = Querious::Security::JwksProvider.new(
+    #   jwks_url: "https://issuer.example.com/.well-known/jwks.json",
+    #   refresh_interval: 5.minutes,
+    # )
+    # auth = Querious::Security::AuthProvider.new
+    # auth.configure_jwt(issuer: "https://issuer.example.com", jwks_provider: jwks)
+    # ```
     class JwksProvider
       getter jwks_url : String?
       getter refresh_interval : Time::Span
