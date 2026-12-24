@@ -17,14 +17,20 @@ module Querious
     # `execute` (never holding static off-GC buffers) and applies optional
     # zero-copy projection and fetch limits deterministically.
     class VirtualTableExec < ExecutionPlan
+      # Qualified name of the virtual table (for example, `"system.tables"`).
       getter table_name : String
+      # Output `Arrow::Schema` after applying `#projection`.
       getter schema : Arrow::Schema
+      # Optional column projection indices applied to materialized batches.
       getter projection : Array(Int32)?
+      # Optional maximum row limit applied to materialized batches.
       getter fetch : Int64?
 
       @full_schema : Arrow::Schema
       @materialize : Proc(Arrow::MemoryPool, Arrow::RecordBatch?)
 
+      # Creates a `VirtualTableExec` whose block materializes a fresh `Arrow::RecordBatch`
+      # on demand using the provided `Arrow::MemoryPool`.
       def initialize(
         @table_name : String,
         @full_schema : Arrow::Schema,
@@ -40,19 +46,24 @@ module Querious
                   end
       end
 
+      # Always returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Always returns an empty array because virtual tables are leaf operators.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Executes partition `0` and returns a single-partition `RecordBatchStream`.
+      # Raises `ArgumentError` if `partition != 0`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         raise ArgumentError.new("VirtualTableExec only has 1 partition, got #{partition}") unless partition == 0
         VirtualTableStream.new(@schema, @projection, @fetch, context.memory_pool, context.cancellation, @materialize)
       end
 
+      # Writes a human-readable operator summary (table name, projection, fetch) to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = ["VirtualTableExec: table=#{@table_name}"]
         if proj = @projection
@@ -135,9 +146,17 @@ module Querious
 
     # Virtual `system.tables` table dynamically enumerating every catalog,
     # schema, and table registered in a `Session`.
+    #
+    # ```
+    # session = Querious::Session.new
+    # session.register_system_schema
+    # batches = session.collect(session.sql("SELECT catalog_name, table_name FROM system.tables"))
+    # batches.each(&.release)
+    # ```
     class SystemTablesTable
       include TableProvider
 
+      # Fixed Arrow schema for `system.tables`.
       SCHEMA = Arrow::Schema.new([
         Arrow::Field.new("catalog_name", Arrow::DataType.utf8_view, nullable: false),
         Arrow::Field.new("schema_name", Arrow::DataType.utf8_view, nullable: false),
@@ -148,17 +167,21 @@ module Querious
 
       @session : Session
 
+      # Creates a `SystemTablesTable` backed by `session`.
       def initialize(@session : Session)
       end
 
+      # Returns `SCHEMA`.
       def schema : Arrow::Schema
         SCHEMA
       end
 
+      # Always returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Builds a `VirtualTableExec` scanning all registered tables in the session.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -204,6 +227,7 @@ module Querious
     class SystemQueriesTable
       include TableProvider
 
+      # Fixed Arrow schema for `system.queries`.
       SCHEMA = Arrow::Schema.new([
         Arrow::Field.new("query_id", Arrow::DataType.utf8_view, nullable: false),
         Arrow::Field.new("sql", Arrow::DataType.utf8_view, nullable: false),
@@ -215,17 +239,21 @@ module Querious
 
       @registry : QueryRegistry
 
+      # Creates a `SystemQueriesTable` reading query history from `registry`.
       def initialize(@registry : QueryRegistry)
       end
 
+      # Returns `SCHEMA`.
       def schema : Arrow::Schema
         SCHEMA
       end
 
+      # Always returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Builds a `VirtualTableExec` scanning recorded queries in the registry.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -258,6 +286,7 @@ module Querious
     class SystemMetricsTable
       include TableProvider
 
+      # Fixed Arrow schema for `system.metrics`.
       SCHEMA = Arrow::Schema.new([
         Arrow::Field.new("query_id", Arrow::DataType.utf8_view, nullable: false),
         Arrow::Field.new("operator_name", Arrow::DataType.utf8_view, nullable: false),
@@ -269,17 +298,21 @@ module Querious
 
       @registry : QueryRegistry
 
+      # Creates a `SystemMetricsTable` reading per-operator snapshots from `registry`.
       def initialize(@registry : QueryRegistry)
       end
 
+      # Returns `SCHEMA`.
       def schema : Arrow::Schema
         SCHEMA
       end
 
+      # Always returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Builds a `VirtualTableExec` scanning per-operator metrics in the registry.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -313,6 +346,7 @@ module Querious
 
       @tables : Hash(String, TableProvider)
 
+      # Creates a `SystemSchemaProvider` backed by `session` and `registry`.
       def initialize(session : Session, registry : QueryRegistry)
         @tables = {
           "tables"  => SystemTablesTable.new(session).as(TableProvider),
@@ -321,10 +355,12 @@ module Querious
         }
       end
 
+      # Returns the names of the virtual system tables (`"tables"`, `"queries"`, `"metrics"`).
       def table_names : Array(String)
         @tables.keys
       end
 
+      # Looks up a virtual system table by `name`, returning `nil` if unknown.
       def table?(name : String) : TableProvider?
         @tables[name]?
       end
@@ -337,16 +373,19 @@ module Querious
 
       @schemas : Hash(String, SchemaProvider)
 
+      # Creates a `SystemCatalogProvider` backed by `session` and `registry`.
       def initialize(session : Session, registry : QueryRegistry)
         @schemas = {
           "system" => SystemSchemaProvider.new(session, registry).as(SchemaProvider),
         }
       end
 
+      # Returns the schema names exposed by this catalog (`["system"]`).
       def schema_names : Array(String)
         @schemas.keys
       end
 
+      # Looks up a schema by `name`, returning `nil` if unknown.
       def schema?(name : String) : SchemaProvider?
         @schemas[name]?
       end

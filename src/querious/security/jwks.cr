@@ -143,9 +143,12 @@ module Querious
     # used to translate RFC 7517 JWKs into OpenSSL SubjectPublicKeyInfo (SPKI) DER
     # without touching deprecated low-level RSA/EC_KEY structs.
     module Asn1Der
-      TAG_INTEGER    = 0x02_u8
+      # ASN.1 UNIVERSAL INTEGER tag byte (`0x02`).
+      TAG_INTEGER = 0x02_u8
+      # ASN.1 UNIVERSAL BIT STRING tag byte (`0x03`).
       TAG_BIT_STRING = 0x03_u8
-      TAG_SEQUENCE   = 0x30_u8
+      # ASN.1 UNIVERSAL SEQUENCE tag byte (`0x30`).
+      TAG_SEQUENCE = 0x30_u8
 
       # AlgorithmIdentifier for rsaEncryption (1.2.840.113549.1.1.1) + NULL
       RSA_ALGO_ID = Bytes[
@@ -161,6 +164,7 @@ module Querious
         0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
       ]
 
+      # Writes a DER definite-form length encoding of `len` to `io`.
       def self.encode_length(io : IO, len : Int32) : Nil
         if len < 0x80
           io.write_byte(len.to_u8)
@@ -181,6 +185,7 @@ module Querious
         end
       end
 
+      # Encodes a single DER Tag-Length-Value element for `tag` and `content`.
       def self.encode_tlv(tag : UInt8, content : Bytes) : Bytes
         io = IO::Memory.new(content.size + 6)
         io.write_byte(tag)
@@ -211,6 +216,7 @@ module Querious
         end
       end
 
+      # Encodes `content` as a DER BIT STRING with zero unused trailing bits.
       def self.encode_bit_string(content : Bytes) : Bytes
         buf = Bytes.new(content.size + 1)
         buf[0] = 0x00_u8 # 0 unused bits
@@ -218,6 +224,7 @@ module Querious
         encode_tlv(TAG_BIT_STRING, buf)
       end
 
+      # Concatenates DER-encoded `parts` inside an ASN.1 DER SEQUENCE.
       def self.encode_sequence(*parts : Bytes) : Bytes
         total = parts.sum(&.size)
         io = IO::Memory.new(total)
@@ -329,11 +336,17 @@ module Querious
     # Represents a single public verification key (`RS256` or `ES256`) stored in
     # canonical SubjectPublicKeyInfo DER format and verified via OpenSSL EVP.
     struct JwksKey
+      # Optional JWK Key ID (`kid`) used for key selection and rotation.
       getter kid : String?
+      # JWT signature algorithm (`"RS256"` or `"ES256"`).
       getter alg : String
+      # JWK key type (`"RSA"` or `"EC"`).
       getter kty : String
+      # Canonical ASN.1 SubjectPublicKeyInfo DER bytes.
       getter spki_der : Bytes
 
+      # Creates a `JwksKey` for `alg` (`"RS256"` or `"ES256"`) and `spki_der`.
+      # Raises `ArgumentError` on unsupported algorithms or empty DER bytes.
       def initialize(
         @alg : String,
         @kty : String,
@@ -425,8 +438,11 @@ module Querious
     # auth.configure_jwt(issuer: "https://issuer.example.com", jwks_provider: jwks)
     # ```
     class JwksProvider
+      # Optional HTTP/HTTPS JWKS endpoint URL for automatic key refresh.
       getter jwks_url : String?
+      # TTL after which cached remote JWKS keys are refreshed from `#jwks_url`.
       getter refresh_interval : Time::Span
+      # Minimum cooldown between forced refreshes triggered by an unknown `kid`.
       getter min_unknown_kid_refresh_interval : Time::Span
 
       @mutex = Sync::RWLock.new
@@ -437,6 +453,8 @@ module Querious
       @fetcher : Proc(String, String)?
       @http_timeout : Time::Span
 
+      # Creates a `JwksProvider` with optional remote `jwks_url`, refresh intervals,
+      # and custom HTTP `fetcher` callback (useful for testing or custom TLS clients).
       def initialize(
         @jwks_url : String? = nil,
         @refresh_interval : Time::Span = 5.minutes,
@@ -446,6 +464,7 @@ module Querious
       )
       end
 
+      # Adds a static `JwksKey` (replacing any existing static key with the same `kid` and `alg`).
       def add_key(key : JwksKey) : JwksKey
         @mutex.write do
           if kid = key.kid
@@ -456,6 +475,7 @@ module Querious
         key
       end
 
+      # Parses a PEM-encoded public key and registers it as a static verification key.
       def add_pem_public_key(pem : String, alg : String, kid : String? = nil) : JwksKey
         key = JwksKey.from_pem(pem, alg: alg, kid: kid)
         add_key(key)
@@ -482,6 +502,7 @@ module Querious
         load_jwks_json(body, now: now)
       end
 
+      # Returns all currently loaded static and cached remote `JwksKey`s.
       def keys : Array(JwksKey)
         @mutex.read { @static_keys + @remote_keys }
       end
@@ -570,6 +591,8 @@ module Querious
         result
       end
 
+      # Decodes an unpadded Base64URL string into raw `Bytes`.
+      # Raises `ArgumentError` on invalid Base64URL input.
       def self.decode_base64url(str : String) : Bytes
         padded = case str.bytesize % 4
                  when 2 then "#{str}=="
@@ -660,7 +683,13 @@ module Querious
 
     # Static asymmetric JWT (`RS256` / `ES256`) signing helpers producing
     # RFC 7515 compact JWS strings via OpenSSL EVP.
+    #
+    # ```
+    # claims = {"sub" => JSON::Any.new("svc-1"), "tenant_id" => JSON::Any.new("acme")}
+    # token = Querious::Security::AsymmetricJwt.sign_rs256(claims, rsa_private_pem, kid: "k1")
+    # ```
     module AsymmetricJwt
+      # Signs `claims` using `RS256` (RSASSA-PKCS1-v1_5 with SHA-256) and `private_key_pem`.
       def self.sign_rs256(
         claims : Hash(String, JSON::Any),
         private_key_pem : String,
@@ -669,6 +698,7 @@ module Querious
         sign("RS256", claims, private_key_pem, kid: kid)
       end
 
+      # Signs `claims` using `ES256` (ECDSA P-256 with SHA-256, IEEE P1363 format) and `private_key_pem`.
       def self.sign_es256(
         claims : Hash(String, JSON::Any),
         private_key_pem : String,

@@ -13,12 +13,28 @@ module Querious
     # If a reload encounters missing, half-written, corrupt, or mismatched cert/key
     # files, the error is raised cleanly WITHOUT clobbering the currently valid
     # `OpenSSL::SSL::Context::Server`.
+    #
+    # ```
+    # tls = Querious::Security::ReloadableTlsContext.new(
+    #   cert_path: "/etc/tls/tls.crt",
+    #   key_path: "/etc/tls/tls.key",
+    #   poll_interval: 30.seconds,
+    # ).start_watcher
+    # ssl_ctx = tls.current
+    # tls.stop_watcher
+    # ```
     class ReloadableTlsContext
+      # Filesystem path to the PEM certificate chain file.
       getter cert_path : String
+      # Filesystem path to the PEM private key file.
       getter key_path : String
+      # Optional ALPN protocol names advertised by newly built SSL contexts.
       getter alpn_protocols : Array(String)?
+      # Optional CA certificate file or directory path for client verification.
       getter ca_path : String?
+      # Interval used by the background mtime polling watcher.
       getter poll_interval : Time::Span
+      # Whether `#current` checks file modification times on each access.
       getter? check_mtime_on_access : Bool
 
       @mutex = Sync::RWLock.new
@@ -37,6 +53,8 @@ module Querious
       @stop_ch : Channel(Nil)? = nil
       @done_ch : Channel(Nil)? = nil
 
+      # Loads the initial TLS context from `cert_path` and `key_path`.
+      # Raises if either file is missing, unreadable, or invalid.
       def initialize(
         @cert_path : String,
         @key_path : String,
@@ -57,30 +75,37 @@ module Querious
         @last_reloaded_at = Time.utc
       end
 
+      # Registers a callback invoked whenever a fresh TLS context is successfully swapped in.
       def on_reload=(cb : Proc(OpenSSL::SSL::Context::Server, Nil)?) : Nil
         @mutex.write { @on_reload = cb }
       end
 
+      # Registers a callback invoked when background or on-access reload fails.
       def on_error=(cb : Proc(Exception, Nil)?) : Nil
         @mutex.write { @on_error = cb }
       end
 
+      # Returns the modification time of the currently loaded certificate file.
       def cert_mtime : Time
         @mutex.read { @cert_mtime }
       end
 
+      # Returns the modification time of the currently loaded private key file.
       def key_mtime : Time
         @mutex.read { @key_mtime }
       end
 
+      # Returns the total number of successful hot-reloads since initialization.
       def reload_count : Int64
         @mutex.read { @reload_count }
       end
 
+      # Returns the UTC timestamp of the initial load or most recent reload.
       def last_reloaded_at : Time
         @mutex.read { @last_reloaded_at }
       end
 
+      # Returns `true` if the background mtime watcher fiber is currently running.
       def watching? : Bool
         @watching.get
       end
@@ -228,17 +253,28 @@ module Querious
     # `Socket::Server` wrapper that fetches the active `OpenSSL::SSL::Context::Server`
     # on every accepted connection, enabling zero-downtime TLS certificate hot-reload
     # on stdlib `HTTP::Server` without restarting or rebinding the listening socket.
+    #
+    # ```
+    # tcp = TCPServer.new("127.0.0.1", 8443)
+    # tls_ctx = Querious::Security::ReloadableTlsContext.new("/etc/tls/tls.crt", "/etc/tls/tls.key")
+    # tls_server = Querious::Security::ReloadableTlsServer.new(tcp, tls_ctx)
+    # ```
     class ReloadableTlsServer
       include ::Socket::Server
 
+      # Underlying listening `Socket::Server` (for example, a `TCPServer`).
       getter wrapped : ::Socket::Server
+      # Whether closing this server also closes `#wrapped`.
       property? sync_close : Bool
+      # Returns `true` if `#close` has been called.
       getter? closed : Bool = false
+      # Whether the TLS handshake runs immediately inside `#accept` / `#accept?`.
       property start_immediately : Bool = true
 
       @context : Atomic(OpenSSL::SSL::Context::Server)
       @context_provider : Proc(OpenSSL::SSL::Context::Server)?
 
+      # Wraps `wrapped` with an initial `context` and an optional dynamic `context_provider`.
       def initialize(
         @wrapped : ::Socket::Server,
         context : OpenSSL::SSL::Context::Server,
@@ -249,6 +285,7 @@ module Querious
         @context = Atomic(OpenSSL::SSL::Context::Server).new(context)
       end
 
+      # Convenience constructor binding `wrapped` directly to a `ReloadableTlsContext`.
       def self.new(
         wrapped : ::Socket::Server,
         reloadable : ReloadableTlsContext,
@@ -264,6 +301,7 @@ module Querious
         )
       end
 
+      # Returns the active `OpenSSL::SSL::Context::Server` for the next connection.
       def context : OpenSSL::SSL::Context::Server
         if provider = @context_provider
           provider.call
@@ -272,27 +310,32 @@ module Querious
         end
       end
 
+      # Atomically swaps the static `OpenSSL::SSL::Context::Server` used for new connections.
       def context=(ctx : OpenSSL::SSL::Context::Server) : OpenSSL::SSL::Context::Server
         @context.set(ctx, :release)
         ctx
       end
 
+      # Accepts a client connection from `#wrapped` and wraps it in an `OpenSSL::SSL::Socket::Server`.
       def accept : OpenSSL::SSL::Socket::Server
         new_ssl_socket(@wrapped.accept)
       end
 
+      # Non-raising variant of `#accept`; returns `nil` if the wrapped server is closed.
       def accept? : OpenSSL::SSL::Socket::Server?
         if socket = @wrapped.accept?
           new_ssl_socket(socket)
         end
       end
 
+      # Marks this server closed and closes `#wrapped` if `#sync_close?` is `true`.
       def close : Nil
         return if @closed
         @closed = true
         @wrapped.close if @sync_close
       end
 
+      # Returns the local bound `Socket::Address` of `#wrapped`.
       def local_address : ::Socket::Address
         @wrapped.local_address
       end

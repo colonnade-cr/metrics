@@ -9,21 +9,32 @@ module Querious
     # State machine for continuous alerting rules:
     # `Inactive -> Pending (waiting for `for_duration`) -> Firing -> Resolved`.
     enum AlertState : UInt8
+      # Alert condition is not currently met.
       Inactive
+      # Alert condition is met, waiting for `AlertRule#for_duration` to elapse.
       Pending
+      # Alert has fired and notifications have been dispatched (unless silenced).
       Firing
+      # Previously firing alert whose condition cleared on the latest evaluation.
       Resolved
     end
 
     # Numeric comparison operators for `AlertCondition`.
     enum ComparisonOp : UInt8
+      # Strictly greater than (`>`).
       GreaterThan
+      # Greater than or equal to (`>=`).
       GreaterOrEqual
+      # Strictly less than (`<`).
       LessThan
+      # Less than or equal to (`<=`).
       LessOrEqual
+      # Equal to (`==`).
       Equal
+      # Not equal to (`!=`).
       NotEqual
 
+      # Evaluates `lhs <op> rhs` for this comparison operator.
       def compare(lhs : Float64, rhs : Float64) : Bool
         case self
         when GreaterThan    then lhs > rhs
@@ -43,12 +54,25 @@ module Querious
     #   whose numeric value satisfies `value <op> threshold`)
     # Both can be combined: if `value_column` is set, rows are first filtered by the
     # threshold; if `min_rows` is also set, the filtered row count must be >= `min_rows`.
+    #
+    # ```
+    # cond = Querious::Rules::AlertCondition.threshold(
+    #   "error_rate",
+    #   Querious::Rules::ComparisonOp::GreaterThan,
+    #   0.05,
+    # )
+    # ```
     struct AlertCondition
+      # Optional numeric result column checked against `#op` and `#threshold`.
       getter value_column : String?
+      # Comparison operator applied when `#value_column` is set.
       getter op : ComparisonOp
+      # Numeric threshold compared against `#value_column`.
       getter threshold : Float64
+      # Optional minimum number of matching rows required to trigger the alert.
       getter min_rows : Int64?
 
+      # Creates an `AlertCondition` combining optional column threshold and row-count checks.
       def initialize(
         @value_column : String? = nil,
         @op : ComparisonOp = ComparisonOp::GreaterThan,
@@ -57,10 +81,12 @@ module Querious
       )
       end
 
+      # Creates a row-count condition that triggers when at least `min_rows` rows are returned.
       def self.row_count(min_rows : Int64 = 1_i64) : AlertCondition
         new(value_column: nil, min_rows: min_rows)
       end
 
+      # Creates a column-threshold condition checking `row[column] <op> value`.
       def self.threshold(
         column : String,
         op : ComparisonOp = ComparisonOp::GreaterThan,
@@ -69,6 +95,8 @@ module Querious
         new(value_column: column, op: op, threshold: value)
       end
 
+      # Evaluates this condition against a single decoded SQL result `row`,
+      # returning `{matched?, extracted_value}`.
       def matches_row?(row : Hash(String, JSON::Any)) : {Bool, Float64?}
         if col = @value_column
           val = extract_numeric(row[col]?)
@@ -92,15 +120,33 @@ module Querious
 
     # Continuous recording rule: evaluates `sql` every `interval` and appends
     # materialized result batches into `target_table` on the session.
+    #
+    # ```
+    # rule = Querious::Rules::RecordingRule.new(
+    #   name: "req_per_service",
+    #   sql: "SELECT service, COUNT(*) AS cnt FROM events GROUP BY service",
+    #   target_table: "service_counts",
+    #   interval: 30.seconds,
+    # )
+    # ```
     struct RecordingRule
+      # Unique recording rule name within `#tenant_id`.
       getter name : String
+      # SQL query evaluated on every tick.
       getter sql : String
+      # Destination materialized table name (cannot be a protected core signal table).
       getter target_table : String
+      # Evaluation cadence for background scheduling.
       getter interval : Time::Span
+      # Tenant namespace owning this recording rule.
       getter tenant_id : String
+      # Optional static metadata labels attached to the rule.
       getter labels : Hash(String, String)
+      # Whether this rule is active during scheduled and manual evaluations.
       getter? enabled : Bool
 
+      # Creates a `RecordingRule`. Raises `ArgumentError` if `name`, `sql`, or
+      # `target_table` is blank, or if `target_table` collides with a core signal table.
       def initialize(
         @name : String,
         @sql : String,
@@ -122,18 +168,30 @@ module Querious
     # Continuous alerting rule evaluated on `interval` with `for_duration`
     # hysteresis (`Pending -> Firing -> Resolved`) and fingerprint deduplication.
     struct AlertRule
+      # Unique alert rule name within `#tenant_id`.
       getter name : String
+      # SQL query evaluated on every tick.
       getter sql : String
+      # Evaluation cadence for background scheduling.
       getter interval : Time::Span
+      # Trigger condition evaluated against SQL query result rows.
       getter condition : AlertCondition
+      # Minimum duration the condition must hold before transitioning `Pending -> Firing`.
       getter for_duration : Time::Span
+      # Alert severity label (for example, `"warning"` or `"critical"`).
       getter severity : String
+      # Static labels merged into every `AlertFinding` produced by this rule.
       getter labels : Hash(String, String)
+      # Human-readable annotations (for example, `"summary"`, `"description"`).
       getter annotations : Hash(String, String)
+      # Tenant namespace owning this alert rule.
       getter tenant_id : String
+      # Result column names copied into alert labels to group and fingerprint distinct instances.
       getter group_by_columns : Array(String)
+      # Whether this rule is active during scheduled and manual evaluations.
       getter? enabled : Bool
 
+      # Creates an `AlertRule`. Raises `ArgumentError` if `name` or `sql` is blank.
       def initialize(
         @name : String,
         @sql : String,
@@ -154,13 +212,18 @@ module Querious
 
     # Single label matcher used by `Silence` rules (`=`, `!=`, `=~`, `!~`).
     struct LabelMatcher
+      # Label key inspected in the alert's label map.
       getter name : String
+      # Exact string or regular expression pattern to match against.
       getter value : String
+      # Whether `#value` is compiled and evaluated as a `Regex`.
       getter? is_regex : Bool
+      # Whether the matcher requires equality (`true`) or inequality (`false`).
       getter? is_equal : Bool
 
       @regex : Regex?
 
+      # Creates a `LabelMatcher`, compiling `value` as a `Regex` when `is_regex` is `true`.
       def initialize(
         @name : String,
         @value : String,
@@ -170,6 +233,7 @@ module Querious
         @regex = @is_regex ? Regex.new(@value) : nil
       end
 
+      # Returns `true` if `labels` satisfies this matcher.
       def matches?(labels : Hash(String, String)) : Bool
         actual = labels[@name]? || ""
         matched = if re = @regex
@@ -184,14 +248,22 @@ module Querious
     # Time-bounded silence suppressing alert notifications whose labels satisfy
     # all `matchers` during `[starts_at, ends_at]`.
     struct Silence
+      # Unique silence identifier within `#tenant_id`.
       getter id : String
+      # Label matchers that must all match for this silence to suppress an alert.
       getter matchers : Array(LabelMatcher)
+      # Inclusive start time of the silence window.
       getter starts_at : Time
+      # Inclusive end time of the silence window.
       getter ends_at : Time
+      # Operator or principal who created the silence.
       getter created_by : String
+      # Human-readable reason or ticket link explaining the silence.
       getter comment : String
+      # Tenant namespace to which this silence applies.
       getter tenant_id : String
 
+      # Creates a time-bounded `Silence`.
       def initialize(
         @id : String,
         @matchers : Array(LabelMatcher),
@@ -203,10 +275,13 @@ module Querious
       )
       end
 
+      # Returns `true` if `at` falls within `[starts_at, ends_at]`.
       def active?(at : Time = Time.utc) : Bool
         at >= @starts_at && at <= @ends_at
       end
 
+      # Returns `true` if this silence is active at `at`, has at least one matcher,
+      # and every matcher matches `labels`.
       def matches?(labels : Hash(String, String), at : Time = Time.utc) : Bool
         return false unless active?(at)
         return false if @matchers.empty?
@@ -216,20 +291,34 @@ module Querious
 
     # Concrete alert instance identified by a deterministic `fingerprint`.
     struct AlertFinding
+      # Deterministic SHA-256 hex fingerprint identifying this alert series.
       getter fingerprint : String
+      # Name of the `AlertRule` that produced this finding.
       getter rule_name : String
+      # Tenant identifier owning the alert.
       getter tenant_id : String
+      # Current alert lifecycle state (`Pending`, `Firing`, `Resolved`, or `Inactive`).
       getter state : AlertState
+      # Alert severity label.
       getter severity : String
+      # Merged rule and grouped row labels.
       getter labels : Hash(String, String)
+      # Rule annotations attached to the finding.
       getter annotations : Hash(String, String)
+      # Numeric trigger value extracted from the query result, if applicable.
       getter value : Float64?
+      # Number of matching rows associated with this fingerprint.
       getter row_count : Int64
+      # Timestamp when this alert instance first entered `Pending` or `Firing`.
       getter starts_at : Time
+      # Timestamp when this alert instance transitioned to `Resolved`, or `nil` while active.
       getter ends_at : Time?
+      # Timestamp of the most recent evaluation that updated this finding.
       getter updated_at : Time
+      # Whether notifications for this finding were suppressed by an active `Silence`.
       getter? silenced : Bool
 
+      # Creates an `AlertFinding` snapshot.
       def initialize(
         @fingerprint : String,
         @rule_name : String,
@@ -247,6 +336,7 @@ module Querious
       )
       end
 
+      # Serializes this finding as a JSON object into `json`.
       def to_json(json : JSON::Builder) : Nil
         json.object do
           json.field "fingerprint", @fingerprint
@@ -326,6 +416,7 @@ module Querious
 
     # Abstract destination for fired and resolved `AlertFinding` notifications.
     abstract class AlertSink
+      # Delivers `finding` to this alert destination.
       abstract def send(finding : AlertFinding) : Nil
     end
 
@@ -334,22 +425,37 @@ module Querious
     class CallbackAlertSink < AlertSink
       @callback : Proc(AlertFinding, Nil)
 
+      # Creates a `CallbackAlertSink` invoking `block` on every dispatched finding.
       def initialize(&block : AlertFinding -> Nil)
         @callback = block
       end
 
+      # Invokes the registered callback with `finding`.
       def send(finding : AlertFinding) : Nil
         @callback.call(finding)
       end
     end
 
     # HTTP Webhook / Slack-compatible JSON alert sink.
+    #
+    # ```
+    # sink = Querious::Rules::WebhookAlertSink.new(
+    #   "https://hooks.slack.com/services/T000/B000/XXXX",
+    #   format: :slack,
+    #   timeout: 5.seconds,
+    # )
+    # ```
     class WebhookAlertSink < AlertSink
+      # Destination HTTP/HTTPS webhook URL.
       getter url : String
+      # Payload format (`:webhook` for raw JSON or `:slack` for Slack Incoming Webhooks).
       getter format : Symbol
+      # HTTP headers sent with each webhook POST request.
       getter headers : HTTP::Headers
+      # Connection and read timeout for each HTTP POST request.
       getter timeout : Time::Span
 
+      # Creates a `WebhookAlertSink` posting JSON payloads to `url`.
       def initialize(
         @url : String,
         @format : Symbol = :webhook,
@@ -362,6 +468,8 @@ module Querious
         end
       end
 
+      # POSTs `finding` (formatted as raw JSON or Slack attachment JSON) to `#url`.
+      # Raises `Querious::Error` on non-2xx responses.
       def send(finding : AlertFinding) : Nil
         payload = @format == :slack ? finding.to_slack_json : finding.to_json
         uri = URI.parse(@url)
@@ -385,15 +493,18 @@ module Querious
     class MaterializedTargetTable
       include TableProvider
 
+      # Fixed `Arrow::Schema` of batches stored in this table.
       getter schema : Arrow::Schema
 
       @mutex = Sync::RWLock.new
       @batches = [] of Arrow::RecordBatch
       @max_batches : Int32
 
+      # Creates a `MaterializedTargetTable` retaining up to `max_batches` batches.
       def initialize(@schema : Arrow::Schema, @max_batches : Int32 = 1024)
       end
 
+      # Always returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
@@ -418,10 +529,12 @@ module Querious
         rows
       end
 
+      # Returns the number of materialized `Arrow::RecordBatch`es currently retained.
       def batch_count : Int32
         @mutex.read { @batches.size }
       end
 
+      # Builds an `ExecutionPlan` over a retained point-in-time snapshot of all stored batches.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -537,6 +650,7 @@ module Querious
         end
       end
 
+      # Releases and clears all currently retained off-GC batches.
       def clear : Nil
         @mutex.write do
           @batches.each(&.release)
@@ -544,10 +658,12 @@ module Querious
         end
       end
 
+      # Alias for `#clear`; releases all retained off-GC batches.
       def close : Nil
         clear
       end
 
+      # Alias for `#clear`; releases all retained off-GC batches.
       def release : Nil
         clear
       end
@@ -560,10 +676,27 @@ module Querious
     # - `AlertRule`: periodic SQL evaluation with `Pending -> Firing -> Resolved`
     #   state machine (`for_duration`), fingerprint deduplication, active `Silence`
     #   suppression, and dispatch to `AlertSink`s (HTTP Webhook, Slack, in-process `on_finding`)
+    #
+    # ```
+    # engine = Querious::Rules::RulesEngine.new(session)
+    # engine.on_finding { |f| puts "[#{f.state}] #{f.rule_name}" }
+    # engine.add_alert_rule(
+    #   Querious::Rules::AlertRule.new(
+    #     name: "error_spike",
+    #     sql: "SELECT COUNT(*) AS errs FROM logs WHERE level = 'ERROR'",
+    #     condition: Querious::Rules::AlertCondition.threshold("errs", Querious::Rules::ComparisonOp::GreaterThan, 5.0),
+    #   )
+    # )
+    # engine.evaluate_all
+    # engine.close
+    # ```
     class RulesEngine
+      # Core observability signal table names that recording rules are forbidden from overwriting.
       PROTECTED_SIGNAL_TABLES = Set{"spans", "logs", "metrics", "datapoints", "series", "resources", "scopes"}
 
+      # `Querious::Session` used to execute recording and alerting SQL queries.
       getter session : Session
+      # `Arrow::MemoryPool` used for materialized batches.
       getter pool : Arrow::MemoryPool
 
       @mutex = Sync::RWLock.new
@@ -581,6 +714,8 @@ module Querious
 
       @pool : Arrow::MemoryPool
 
+      # Creates a `RulesEngine` bound to `session`, with optional initial `sinks`,
+      # an `on_finding` callback, and an explicit `pool` (defaults to `session.memory_pool`).
       def initialize(
         @session : Session,
         sinks : Array(AlertSink) = [] of AlertSink,
@@ -594,16 +729,20 @@ module Querious
         end
       end
 
+      # Registers an `AlertSink` to receive fired and resolved `AlertFinding` notifications.
       def add_sink(sink : AlertSink) : Nil
         @mutex.write { @sinks << sink }
       end
 
+      # Registers an in-process callback sink receiving every dispatched `AlertFinding`.
       def on_finding(&block : AlertFinding -> Nil) : CallbackAlertSink
         sink = CallbackAlertSink.new(&block)
         add_sink(sink)
         sink
       end
 
+      # Registers (or replaces) a `RecordingRule`. Raises `ArgumentError` if
+      # `rule.target_table` is in `PROTECTED_SIGNAL_TABLES`.
       def add_recording_rule(rule : RecordingRule) : Nil
         if PROTECTED_SIGNAL_TABLES.includes?(rule.target_table.strip.downcase)
           raise ArgumentError.new("RecordingRule target_table '#{rule.target_table}' cannot overwrite core signal table")
@@ -611,6 +750,7 @@ module Querious
         @mutex.write { @recording_rules[{rule.tenant_id, rule.name}] = rule }
       end
 
+      # Removes a recording rule by `name` and `tenant_id`. Returns `true` if removed.
       def remove_recording_rule(name : String, tenant_id : String = "default") : Bool
         key = {tenant_id, name}
         @mutex.write do
@@ -619,10 +759,13 @@ module Querious
         end
       end
 
+      # Registers (or replaces) an `AlertRule`.
       def add_alert_rule(rule : AlertRule) : Nil
         @mutex.write { @alert_rules[{rule.tenant_id, rule.name}] = rule }
       end
 
+      # Removes an alert rule by `name` and `tenant_id`, clearing any tracked alert
+      # states associated with that rule. Returns `true` if removed.
       def remove_alert_rule(name : String, tenant_id : String = "default") : Bool
         key = {tenant_id, name}
         @mutex.write do
@@ -634,14 +777,17 @@ module Querious
         end
       end
 
+      # Registers (or replaces) a `Silence` rule.
       def add_silence(silence : Silence) : Nil
         @mutex.write { @silences[{silence.tenant_id, silence.id}] = silence }
       end
 
+      # Removes a silence by `id` and `tenant_id`. Returns `true` if removed.
       def remove_silence(id : String, tenant_id : String = "default") : Bool
         @mutex.write { !@silences.delete({tenant_id, id}).nil? }
       end
 
+      # Returns registered `Silence`s, optionally filtered to `tenant_id`.
       def silences(tenant_id : String? = nil) : Array(Silence)
         @mutex.read do
           if tid = tenant_id
@@ -652,6 +798,7 @@ module Querious
         end
       end
 
+      # Returns registered `AlertRule`s, optionally filtered to `tenant_id`.
       def alert_rules(tenant_id : String? = nil) : Array(AlertRule)
         @mutex.read do
           if tid = tenant_id
@@ -662,6 +809,7 @@ module Querious
         end
       end
 
+      # Returns registered `RecordingRule`s, optionally filtered to `tenant_id`.
       def recording_rules(tenant_id : String? = nil) : Array(RecordingRule)
         @mutex.read do
           if tid = tenant_id
@@ -672,6 +820,7 @@ module Querious
         end
       end
 
+      # Returns all currently `Pending` or `Firing` `AlertFinding`s, optionally filtered to `tenant_id`.
       def active_alerts(tenant_id : String? = nil) : Array(AlertFinding)
         @mutex.read do
           @alert_states.values.select do |f|
@@ -680,6 +829,7 @@ module Querious
         end
       end
 
+      # Returns all tracked `AlertFinding` states (including `Resolved`), optionally filtered to `tenant_id`.
       def all_alert_states(tenant_id : String? = nil) : Array(AlertFinding)
         @mutex.read do
           if tid = tenant_id
@@ -690,14 +840,17 @@ module Querious
         end
       end
 
+      # Looks up the `MaterializedTargetTable` created for `target_table` and `tenant_id`, or `nil`.
       def materialized_table(target_table : String, tenant_id : String = "default") : MaterializedTargetTable?
         @mutex.read { @materialized_tables[{tenant_id, target_table}]? }
       end
 
+      # Returns the latest `AlertFinding` state tracked for `fingerprint`, or `nil`.
       def alert_state(fingerprint : String) : AlertFinding?
         @mutex.read { @alert_states[fingerprint]? }
       end
 
+      # Returns `true` if the background scheduler fiber is currently running.
       def running? : Bool
         @running.get
       end

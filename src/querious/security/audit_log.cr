@@ -10,10 +10,12 @@ module Querious
     # JSON converter preserving UTC RFC3339 microsecond timestamps so
     # tamper-evident audit hashes verify identically before and after JSONL round-trips.
     module AuditTimestampConverter
+      # Parses an RFC 3339 timestamp string from `pull` into UTC `Time`.
       def self.from_json(pull : JSON::PullParser) : Time
         Time::Format::RFC_3339.parse(pull.read_string).to_utc
       end
 
+      # Serializes `value` as a UTC RFC 3339 string with 6 fractional microsecond digits.
       def self.to_json(value : Time, json : JSON::Builder) : Nil
         json.string(value.to_utc.to_rfc3339(fraction_digits: 6))
       end
@@ -23,18 +25,29 @@ module Querious
     struct AuditEntry
       include JSON::Serializable
 
+      # Monotonically increasing sequence number within the audit log.
       getter seq : Int64
+      # UTC event timestamp truncated to microsecond precision.
       @[JSON::Field(converter: Querious::Security::AuditTimestampConverter)]
       getter timestamp : Time
+      # Audited operation name (for example, `"tenant.create"` or `"key.rotate"`).
       getter action : String
+      # Principal that initiated the action.
       getter actor : String
+      # Tenant associated with the audited event.
       getter tenant_id : String
+      # Target resource identifier affected by the action.
       getter resource : String
+      # Outcome status string (for example, `"success"` or `"denied"`).
       getter outcome : String
+      # Additional structured key-value metadata included in the canonical hash.
       getter details : Hash(String, String)
+      # SHA-256 hex hash of the preceding audit entry (`AuditLog::GENESIS_HASH` for entry 1).
       getter prev_hash : String
+      # SHA-256 hex digest of this entry's canonical payload and `#prev_hash`.
       getter entry_hash : String
 
+      # Creates an `AuditEntry` with all fields and precomputed hash-chain links.
       def initialize(
         @seq : Int64,
         @timestamp : Time,
@@ -52,22 +65,26 @@ module Querious
 
     # Pluggable sink receiving serialized JSONL audit log lines.
     abstract class AuditSink
+      # Persists or forwards a single JSON-encoded `AuditEntry` line.
       abstract def write_entry(json_line : String) : Nil
     end
 
     # Durable append-only JSONL file sink with per-entry flush.
     class FileAuditSink < AuditSink
+      # Filesystem path of the append-only JSONL audit file.
       getter path : String
 
       @mutex = Sync::Mutex.new
       @file : File?
 
+      # Opens (or creates, along with parent directories) the JSONL audit log at `path`.
       def initialize(@path : String)
         dir = File.dirname(@path)
         FileUtils.mkdir_p(dir) unless dir.empty? || dir == "."
         @file = File.open(@path, "a")
       end
 
+      # Appends `json_line` to the underlying file and flushes immediately.
       def write_entry(json_line : String) : Nil
         @mutex.synchronize do
           file = @file
@@ -80,6 +97,7 @@ module Querious
         end
       end
 
+      # Closes the underlying file handle if currently open.
       def close : Nil
         @mutex.synchronize do
           if file = @file
@@ -95,13 +113,16 @@ module Querious
     class CallbackAuditSink < AuditSink
       @callback : Proc(String, Nil)
 
+      # Creates a `CallbackAuditSink` invoking `callback` for each audit line.
       def initialize(@callback : Proc(String, Nil))
       end
 
+      # Creates a `CallbackAuditSink` invoking `block` for each audit line.
       def initialize(&block : String -> Nil)
         @callback = block
       end
 
+      # Invokes the registered callback with `json_line`.
       def write_entry(json_line : String) : Nil
         @callback.call(json_line)
       end
@@ -110,10 +131,20 @@ module Querious
     # Thread-safe, tamper-evident security audit log maintaining a monotonic
     # sequence number, SHA-256 hash chain, bounded in-memory ring buffer, and
     # optional durable `AuditSink`.
+    #
+    # ```
+    # log = Querious::Security::AuditLog.new
+    # log.record(action: "key.create", actor: "admin", tenant_id: "acme", resource: "apikey:1")
+    # entries = log.recent(10)
+    # Querious::Security::AuditLog.verify_chain(entries) # => true
+    # ```
     class AuditLog
+      # Initial `prev_hash` value (64 hex zeros) used before the first audit entry.
       GENESIS_HASH = "0" * 64
 
+      # Maximum number of entries retained in the in-memory ring buffer.
       getter max_memory_entries : Int32
+      # Optional durable `AuditSink` receiving every recorded entry as JSONL.
       getter sink : AuditSink?
 
       @mutex = Sync::Mutex.new
@@ -121,6 +152,9 @@ module Querious
       @last_hash : String
       @entries = Deque(AuditEntry).new
 
+      # Creates an `AuditLog` with an optional durable `sink`, bounded in-memory
+      # buffer size `max_memory_entries`, and optional chain continuation state
+      # (`initial_seq` and `initial_prev_hash`).
       def initialize(
         @sink : AuditSink? = nil,
         @max_memory_entries : Int32 = 10_000,
@@ -131,18 +165,24 @@ module Querious
         @last_hash = initial_prev_hash
       end
 
+      # Returns the most recently assigned monotonic sequence number.
       def sequence : Int64
         @mutex.synchronize { @seq }
       end
 
+      # Returns the SHA-256 hex hash of the most recently recorded entry
+      # (or `GENESIS_HASH` if no entries have been recorded).
       def last_hash : String
         @mutex.synchronize { @last_hash }
       end
 
+      # Returns the number of entries currently held in the in-memory ring buffer.
       def size : Int32
         @mutex.synchronize { @entries.size }
       end
 
+      # Appends a new hash-chained `AuditEntry`, persists it to `#sink` if
+      # configured, and returns the immutable entry.
       def record(
         action : String,
         actor : String,
@@ -242,6 +282,12 @@ module Querious
 
       # Verifies that `entries` form an unbroken SHA-256 hash chain starting at
       # `initial_prev_hash` with strictly consecutive sequence numbers and unmodified payloads.
+      #
+      # ```
+      # log = Querious::Security::AuditLog.new
+      # log.record(action: "tenant.create", actor: "admin", tenant_id: "acme")
+      # Querious::Security::AuditLog.verify_chain(log.recent(10)) # => true
+      # ```
       def self.verify_chain(
         entries : Array(AuditEntry),
         initial_prev_hash : String = GENESIS_HASH,
@@ -546,6 +592,8 @@ module Querious
         w.final_digest
       end
 
+      # Computes the canonical 64-character lowercase SHA-256 hex digest for an
+      # audit entry payload chained onto `prev_hash`.
       def self.compute_hash(
         prev_hash : String,
         seq : Int64,

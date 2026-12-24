@@ -9,15 +9,23 @@ module Querious
     # servers can emit `429 Too Many Requests` + `Retry-After` and gRPC/Flight
     # servers can return `RESOURCE_EXHAUSTED` (status code 8).
     class QuotaExceededError < Querious::Error
-      GRPC_RESOURCE_EXHAUSTED =   8
-      HTTP_TOO_MANY_REQUESTS  = 429
+      # gRPC status code for `RESOURCE_EXHAUSTED` (`8`).
+      GRPC_RESOURCE_EXHAUSTED = 8
+      # HTTP status code for `429 Too Many Requests`.
+      HTTP_TOO_MANY_REQUESTS = 429
 
+      # Tenant identifier that breached the quota.
       getter tenant_id : String
+      # Name of the breached resource dimension (for example, `"ingest_bytes"` or `"query_concurrency"`).
       getter resource : String
+      # Suggested client retry delay in seconds.
       getter retry_after_seconds : Int32
+      # Effective configured limit for `#resource`.
       getter limit : Int64
+      # Observed usage or requested amount that exceeded `#limit`.
       getter current : Int64
 
+      # Creates a `QuotaExceededError` for `tenant_id` and `resource`.
       def initialize(
         @tenant_id : String,
         @resource : String,
@@ -29,28 +37,47 @@ module Querious
         super(message)
       end
 
+      # Returns `HTTP_TOO_MANY_REQUESTS` (`429`).
       def http_status_code : Int32
         HTTP_TOO_MANY_REQUESTS
       end
 
+      # Returns `GRPC_RESOURCE_EXHAUSTED` (`8`).
       def grpc_status_code : Int32
         GRPC_RESOURCE_EXHAUSTED
       end
     end
 
     # Per-tenant resource quota limits. Zero (`0`) means unlimited for that dimension.
+    #
+    # ```
+    # quota = Querious::Security::QuotaConfig.new(
+    #   ingest_bytes_per_sec: 10_000_000_i64,
+    #   max_concurrent_queries: 8,
+    #   max_query_memory_bytes: 512_i64 * 1024 * 1024,
+    # )
+    # ```
     struct QuotaConfig
       include JSON::Serializable
 
+      # Sustained ingest rate limit in bytes per second (`0` = unlimited).
       getter ingest_bytes_per_sec : Int64 = 0_i64
+      # Token-bucket burst capacity in bytes (defaults to `#ingest_bytes_per_sec`).
       getter ingest_bytes_burst : Int64 = 0_i64
+      # Sustained ingest rate limit in events per second (`0` = unlimited).
       getter ingest_events_per_sec : Int64 = 0_i64
+      # Token-bucket burst capacity in events (defaults to `#ingest_events_per_sec`).
       getter ingest_events_burst : Int64 = 0_i64
+      # Maximum number of distinct active metric series allowed (`0` = unlimited).
       getter max_active_series : Int64 = 0_i64
+      # Maximum number of concurrently executing queries (`0` = unlimited).
       getter max_concurrent_queries : Int32 = 0
+      # Maximum memory budget per query in bytes (`0` = unlimited).
       getter max_query_memory_bytes : Int64 = 0_i64
+      # Maximum bytes scanned per query (`0` = unlimited).
       getter max_query_scan_bytes : Int64 = 0_i64
 
+      # Creates a `QuotaConfig` with optional limits; zero disables enforcement for that dimension.
       def initialize(
         @ingest_bytes_per_sec : Int64 = 0_i64,
         ingest_bytes_burst : Int64 = 0_i64,
@@ -65,22 +92,33 @@ module Querious
         @ingest_events_burst = ingest_events_burst > 0_i64 ? ingest_events_burst : @ingest_events_per_sec
       end
 
+      # Normalizes omitted or non-positive burst capacities to match their per-second
+      # rates after JSON deserialization.
       def after_initialize : Nil
         @ingest_bytes_burst = @ingest_bytes_per_sec if @ingest_bytes_burst <= 0_i64
         @ingest_events_burst = @ingest_events_per_sec if @ingest_events_burst <= 0_i64
       end
     end
 
+    # Alias for `QuotaConfig` used by control-plane tenant quota overrides.
     alias TenantQuota = QuotaConfig
 
     # Token-bucket rate limiter with monotonic refill and Retry-After estimation.
+    #
+    # ```
+    # bucket = Querious::Security::TokenBucket.new(rate_per_sec: 1_000_i64, capacity: 2_000_i64)
+    # ok, retry_after = bucket.try_consume(500_i64)
+    # ```
     class TokenBucket
+      # Sustained refill rate in tokens per second.
       getter rate_per_sec : Float64
+      # Maximum burst token capacity.
       getter capacity : Float64
 
       @tokens : Float64
       @last_refill : Time::Instant
 
+      # Creates a `TokenBucket` starting full at `max(capacity, rate_per_sec)`.
       def initialize(rate_per_sec : Int64, capacity : Int64 = rate_per_sec)
         @rate_per_sec = rate_per_sec.to_f64
         @capacity = Math.max(capacity, rate_per_sec).to_f64
@@ -105,6 +143,7 @@ module Querious
         end
       end
 
+      # Refills the bucket to `now` and returns the number of currently available tokens.
       def available(now : Time::Instant = Time.instant) : Float64
         refill(now)
         @tokens
@@ -122,14 +161,17 @@ module Querious
 
     # RAII-style permit for an active query concurrency slot.
     class QueryPermit
+      # Tenant identifier holding this concurrency slot.
       getter tenant_id : String
 
       @enforcer : QuotaEnforcer
       @released = Atomic(Bool).new(false)
 
+      # Creates a `QueryPermit` associated with `enforcer` and `tenant_id`.
       def initialize(@enforcer : QuotaEnforcer, @tenant_id : String)
       end
 
+      # Idempotently releases the query concurrency slot back to the `QuotaEnforcer`.
       def release : Nil
         return if @released.swap(true)
         @enforcer.release_query_slot(@tenant_id)
@@ -141,6 +183,15 @@ module Querious
     # - Active metric series cardinality caps
     # - Query concurrency semaphores
     # - Per-query memory and scan-byte budgets
+    #
+    # ```
+    # enforcer = Querious::Security::QuotaEnforcer.new(
+    #   Querious::Security::QuotaConfig.new(max_concurrent_queries: 4)
+    # )
+    # enforcer.with_query_slot("acme") do
+    #   enforcer.enforce_query_budgets!("acme", memory_bytes: 1024_i64)
+    # end
+    # ```
     class QuotaEnforcer
       private class TenantState
         property bytes_bucket : TokenBucket?
@@ -168,6 +219,7 @@ module Querious
         end
       end
 
+      # Default `QuotaConfig` applied to tenants without an explicit override.
       getter default_config : QuotaConfig
 
       @mutex = Sync::Mutex.new
@@ -175,28 +227,31 @@ module Querious
       @tenant_configs = {} of String => QuotaConfig
       @states = {} of String => TenantState
 
+      # Creates a `QuotaEnforcer` with `default_config` scaled across `cluster_node_count` nodes.
       def initialize(@default_config : QuotaConfig = QuotaConfig.new, cluster_node_count : Int32 = 1)
         @cluster_node_count.set(Math.max(1, cluster_node_count))
       end
 
-      # Scales a global quota limit across `nodes` active cluster nodes using
-      # integer ceiling division `ceil(limit / nodes)`. Zero/negative means unlimited.
+      # :nodoc:
       protected def self.scale_limit(limit : Int64, nodes : Int32) : Int64
         return 0_i64 if limit <= 0_i64
         n = Math.max(1, nodes).to_i64
         (limit + n - 1_i64) // n
       end
 
+      # :nodoc:
       protected def self.scale_limit(limit : Int32, nodes : Int32) : Int32
         return 0 if limit <= 0
         n = Math.max(1, nodes)
         (limit + n - 1) // n
       end
 
+      # Returns the active cluster node count used to partition global tenant quotas.
       def cluster_node_count : Int32
         @cluster_node_count.get
       end
 
+      # Updates the active cluster node count; equivalent to `#set_cluster_node_count`.
       def cluster_node_count=(n : Int32) : Int32
         set_cluster_node_count(n)
       end
@@ -214,6 +269,7 @@ module Querious
         nodes
       end
 
+      # Sets or replaces the quota override for `tenant_id` and reconfigures its active state.
       def set_tenant_quota(tenant_id : String, config : QuotaConfig) : Nil
         @mutex.synchronize do
           @tenant_configs[tenant_id] = config
@@ -223,6 +279,7 @@ module Querious
         end
       end
 
+      # Removes any tenant-specific override for `tenant_id`, reverting to `#default_config`.
       def remove_tenant_quota(tenant_id : String) : Nil
         @mutex.synchronize do
           @tenant_configs.delete(tenant_id)
@@ -232,6 +289,7 @@ module Querious
         end
       end
 
+      # Atomically replaces all per-tenant quota overrides and reconfigures active tenant states.
       def replace_tenant_quotas(configs : Hash(String, QuotaConfig)) : Nil
         @mutex.synchronize do
           @tenant_configs = configs.dup
@@ -242,6 +300,7 @@ module Querious
         end
       end
 
+      # Returns the effective `QuotaConfig` for `tenant_id` (override or `#default_config`).
       def quota_for(tenant_id : String) : QuotaConfig
         @mutex.synchronize do
           @tenant_configs[tenant_id]? || @default_config
@@ -249,6 +308,14 @@ module Querious
       end
 
       # Checks and consumes ingest byte and event token buckets for `tenant_id`.
+      # Raises `QuotaExceededError` (with `retry_after_seconds`) if throttled.
+      #
+      # ```
+      # enforcer = Querious::Security::QuotaEnforcer.new(
+      #   Querious::Security::QuotaConfig.new(ingest_bytes_per_sec: 1_000_000_i64)
+      # )
+      # enforcer.check_ingest!("acme", bytes: 4096_i64, events: 10_i64)
+      # ```
       def check_ingest!(
         tenant_id : String,
         bytes : Int64 = 0_i64,
@@ -327,6 +394,7 @@ module Querious
         end
       end
 
+      # Returns the number of distinct active metric series currently tracked for `tenant_id`.
       def active_series_count(tenant_id : String) : Int64
         @mutex.synchronize do
           @states[tenant_id]?.try(&.active_series.size.to_i64) || 0_i64
@@ -364,6 +432,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       protected def release_query_slot(tenant_id : String) : Nil
         @mutex.synchronize do
           if st = @states[tenant_id]?
@@ -372,12 +441,14 @@ module Querious
         end
       end
 
+      # Returns the number of currently executing queries for `tenant_id`.
       def active_queries(tenant_id : String) : Int32
         @mutex.synchronize do
           @states[tenant_id]?.try(&.active_queries) || 0
         end
       end
 
+      # Raises `QuotaExceededError` if `bytes` exceeds `tenant_id`'s `max_query_memory_bytes`.
       def check_query_memory!(tenant_id : String, bytes : Int64) : Nil
         cfg = quota_for(tenant_id)
         cap = cfg.max_query_memory_bytes
@@ -393,6 +464,7 @@ module Querious
         )
       end
 
+      # Raises `QuotaExceededError` if `bytes` exceeds `tenant_id`'s `max_query_scan_bytes`.
       def check_query_scan_bytes!(tenant_id : String, bytes : Int64) : Nil
         cfg = quota_for(tenant_id)
         cap = cfg.max_query_scan_bytes
@@ -408,6 +480,7 @@ module Querious
         )
       end
 
+      # Checks both query memory and query scan-byte budgets for `tenant_id`.
       def enforce_query_budgets!(
         tenant_id : String,
         memory_bytes : Int64 = 0_i64,
@@ -417,6 +490,7 @@ module Querious
         check_query_scan_bytes!(tenant_id, scan_bytes)
       end
 
+      # Clears all live rate-limiter buckets, active series, and counters for `tenant_id`.
       def reset_tenant(tenant_id : String) : Nil
         @mutex.synchronize { @states.delete(tenant_id) }
       end

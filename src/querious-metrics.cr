@@ -73,6 +73,13 @@ module Querious
 
     # Executes `sql` with per-operator metrics instrumentation and returns the
     # materialized `RecordBatch`es alongside the formatted `EXPLAIN ANALYZE` tree.
+    #
+    # ```
+    # session = Querious::Session.new
+    # batches, tree = session.explain_analyze("SELECT 1 + 1 AS sum")
+    # puts tree
+    # batches.each(&.release)
+    # ```
     def explain_analyze(sql : String) : {Array(Arrow::RecordBatch), String}
       phys = create_physical_plan(sql(sql))
       exec_plan = phys.output_partitions > 1 ? Physical::CoalescePartitionsExec.new(phys) : phys

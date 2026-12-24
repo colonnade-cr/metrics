@@ -41,17 +41,34 @@ module Querious
     end
 
     # Point-in-time immutable snapshot of an operator's runtime metrics.
+    #
+    # ```
+    # metrics = Querious::Metrics::OperatorMetrics.new
+    # metrics.record_batch(128_i64)
+    # snap = metrics.snapshot("FilterExec", partition: 0)
+    # puts snap # => "rows=128, batches=1, compute=0ns, peak_mem=0B"
+    # ```
     struct MetricsSnapshot
+      # Short operator class name (for example, `"FilterExec"`).
       getter operator_name : String
+      # Zero-based execution partition index.
       getter partition : Int32
+      # Total number of rows emitted by this operator.
       getter output_rows : Int64
+      # Total number of `Arrow::RecordBatch`es emitted by this operator.
       getter output_batches : Int64
+      # Cumulative compute time spent inside `next_message` in nanoseconds.
       getter elapsed_compute_ns : Int64
+      # Peak observed off-GC memory pool usage in bytes during execution.
       getter peak_memory_bytes : Int64
+      # Total number of `Watermark` messages observed.
       getter watermarks_seen : Int64
+      # Timestamp in nanoseconds of the most recently observed `Watermark`.
       getter last_watermark_ns : Int64
+      # Cumulative time spent waiting on downstream backpressure in nanoseconds.
       getter backpressure_wait_ns : Int64
 
+      # Creates a `MetricsSnapshot` for `operator_name` with the given counter values.
       def initialize(
         @operator_name : String,
         @partition : Int32 = 0,
@@ -65,6 +82,7 @@ module Querious
       )
       end
 
+      # Formats the snapshot metrics as a compact key-value summary onto `io`.
       def to_s(io : IO) : Nil
         io << "rows=" << @output_rows
         io << ", batches=" << @output_batches
@@ -80,6 +98,14 @@ module Querious
     end
 
     # Thread-safe atomic runtime telemetry counters for a physical operator.
+    #
+    # ```
+    # metrics = Querious::Metrics::OperatorMetrics.new
+    # metrics.record_batch(500_i64)
+    # metrics.add_elapsed_compute_ns(250_000_i64)
+    # snap = metrics.snapshot("ProjectionExec")
+    # snap.output_rows # => 500
+    # ```
     class OperatorMetrics
       @output_rows = Atomic(Int64).new(0_i64)
       @output_batches = Atomic(Int64).new(0_i64)
@@ -89,45 +115,56 @@ module Querious
       @last_watermark_ns = Atomic(Int64).new(0_i64)
       @backpressure_wait_ns = Atomic(Int64).new(0_i64)
 
+      # Returns the total number of output rows recorded.
       def output_rows : Int64
         @output_rows.get
       end
 
+      # Returns the total number of output batches recorded.
       def output_batches : Int64
         @output_batches.get
       end
 
+      # Returns the cumulative compute duration in nanoseconds.
       def elapsed_compute_ns : Int64
         @elapsed_compute_ns.get
       end
 
+      # Returns the peak recorded memory usage in bytes.
       def peak_memory_bytes : Int64
         @peak_memory_bytes.get
       end
 
+      # Returns the total number of watermarks observed.
       def watermarks_seen : Int64
         @watermarks_seen.get
       end
 
+      # Returns the timestamp in nanoseconds of the most recently recorded watermark.
       def last_watermark_ns : Int64
         @last_watermark_ns.get
       end
 
+      # Returns the cumulative backpressure wait time in nanoseconds.
       def backpressure_wait_ns : Int64
         @backpressure_wait_ns.get
       end
 
+      # Records an emitted batch containing `rows` rows.
       @[AlwaysInline]
       def record_batch(rows : Int64) : Nil
         @output_rows.add(rows) if rows > 0
         @output_batches.add(1_i64)
       end
 
+      # Adds `ns` nanoseconds to the cumulative compute duration counter.
       @[AlwaysInline]
       def add_elapsed_compute_ns(ns : Int64) : Nil
         @elapsed_compute_ns.add(ns) if ns > 0
       end
 
+      # Atomically updates the high-water mark for peak memory usage if `bytes`
+      # exceeds the current peak.
       def record_memory_bytes(bytes : Int64) : Nil
         return if bytes <= 0
         loop do
@@ -138,17 +175,20 @@ module Querious
         end
       end
 
+      # Records an observed watermark with `timestamp_ns`.
       @[AlwaysInline]
       def record_watermark(timestamp_ns : Int64) : Nil
         @watermarks_seen.add(1_i64)
         @last_watermark_ns.set(timestamp_ns)
       end
 
+      # Adds `ns` nanoseconds to the cumulative backpressure wait counter.
       @[AlwaysInline]
       def add_backpressure_wait_ns(ns : Int64) : Nil
         @backpressure_wait_ns.add(ns) if ns > 0
       end
 
+      # Captures an immutable `MetricsSnapshot` of all current counters.
       def snapshot(operator_name : String, partition : Int32 = 0) : MetricsSnapshot
         MetricsSnapshot.new(
           operator_name: operator_name,
@@ -163,6 +203,7 @@ module Querious
         )
       end
 
+      # Resets all atomic counters back to zero.
       def reset : Nil
         @output_rows.set(0_i64)
         @output_batches.set(0_i64)
@@ -177,11 +218,15 @@ module Querious
     # Wraps any `RecordBatchStream`, measuring per-pull compute time,
     # emitted rows/batches, watermarks, and sampled off-GC memory pool usage.
     class InstrumentedStream < RecordBatchStream
+      # Underlying `RecordBatchStream` being measured.
       getter inner : RecordBatchStream
+      # Atomic `OperatorMetrics` updated on every `#next_message` pull.
       getter metrics : OperatorMetrics
 
       @pool : Arrow::MemoryPool
 
+      # Creates an `InstrumentedStream` wrapping `inner` and recording telemetry
+      # into `metrics` while sampling memory usage from `pool`.
       def initialize(
         @inner : RecordBatchStream,
         @metrics : OperatorMetrics,
@@ -189,10 +234,13 @@ module Querious
       )
       end
 
+      # Returns the output `Arrow::Schema` of the wrapped stream.
       def schema : Arrow::Schema
         @inner.schema
       end
 
+      # Pulls the next `StreamMessage` from `#inner`, recording emitted rows,
+      # batches, watermarks, elapsed compute time, and peak memory usage.
       def next_message : StreamMessage
         t0 = Time.instant
         begin
@@ -210,6 +258,7 @@ module Querious
         end
       end
 
+      # Closes the underlying stream.
       def close : Nil
         @inner.close
       end
@@ -217,10 +266,21 @@ module Querious
 
     # Transparent `ExecutionPlan` wrapper that instruments every node in a
     # physical plan tree without mutating the original operator instances.
+    #
+    # ```
+    # phys = session.create_physical_plan(session.sql("SELECT 1 AS x"))
+    # instrumented = Querious::Metrics::InstrumentedExec.wrap(phys)
+    # batches = instrumented.execute(0, Querious::TaskContext.new(session.runtime_env)).collect_batches
+    # puts instrumented.explain_analyze
+    # batches.each(&.release)
+    # ```
     class InstrumentedExec < ExecutionPlan
+      # Underlying `ExecutionPlan` operator being instrumented.
       getter inner : ExecutionPlan
+      # Atomic `OperatorMetrics` collecting telemetry for `#inner`.
       getter metrics : OperatorMetrics
 
+      # Creates an `InstrumentedExec` wrapping `inner` with the given `metrics` collector.
       def initialize(
         @inner : ExecutionPlan,
         @metrics : OperatorMetrics = OperatorMetrics.new,
@@ -251,6 +311,7 @@ module Querious
         new(rewritten)
       end
 
+      # Returns the unqualified class name of the wrapped physical operator.
       def operator_name : String
         full = @inner.class.name
         if idx = full.rindex("::")
@@ -260,43 +321,53 @@ module Querious
         end
       end
 
+      # Returns the output `Arrow::Schema` of the wrapped operator.
       def schema : Arrow::Schema
         @inner.schema
       end
 
+      # Returns the `Boundedness` of the wrapped operator.
       def boundedness : Boundedness
         @inner.boundedness
       end
 
+      # Returns the output `Partitioning` of the wrapped operator.
       def output_partitioning : Partitioning
         @inner.output_partitioning
       end
 
+      # Returns the input `Distribution` requirements of the wrapped operator.
       def required_input_distribution : Array(Distribution)
         @inner.required_input_distribution
       end
 
+      # Returns the output ordering expressions of the wrapped operator, if any.
       def output_ordering : Array(Physical::PhysicalSortExpr)?
         @inner.output_ordering
       end
 
+      # Returns the child execution plans of the wrapped operator.
       def children : Array(ExecutionPlan)
         @inner.children
       end
 
+      # Rebuilds this node with `children`, preserving the attached `#metrics` collector.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         return self if children.empty? && @inner.children.empty?
         InstrumentedExec.new(@inner.with_new_children(children), @metrics)
       end
 
+      # Executes `partition` on the wrapped operator and returns an `InstrumentedStream`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         InstrumentedStream.new(@inner.execute(partition, context), @metrics, context.memory_pool)
       end
 
+      # Captures a `MetricsSnapshot` of this operator for `partition`.
       def snapshot(partition : Int32 = 0) : MetricsSnapshot
         @metrics.snapshot(operator_name, partition)
       end
 
+      # Writes the plain physical plan description of `#inner` to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         @inner.describe(io, indent)
       end
@@ -343,15 +414,24 @@ module Querious
 
     # Summary record of a query execution stored in `QueryRegistry`.
     struct QueryRecord
+      # Unique query identifier assigned by `QueryRegistry` (for example, `"q-1"`).
       getter query_id : String
+      # Original SQL text executed.
       getter sql : String
+      # Terminal query state (`"completed"`, `"cancelled"`, or `"failed"`).
       getter state : String
+      # Query start timestamp in nanoseconds since the Unix epoch.
       getter started_at_ns : Int64
+      # End-to-end execution duration in nanoseconds.
       getter duration_ns : Int64
+      # Total number of rows produced by the query.
       getter output_rows : Int64
+      # Peak observed off-GC memory usage in bytes.
       getter peak_memory_bytes : Int64
+      # Formatted `EXPLAIN ANALYZE` tree summary.
       getter plan_summary : String
 
+      # Creates a `QueryRecord` summarizing a single query execution.
       def initialize(
         @query_id : String,
         @sql : String,
@@ -367,6 +447,14 @@ module Querious
 
     # Thread-safe bounded ring-buffer of executed queries and their per-operator
     # `MetricsSnapshot`s. Does not retain any off-GC `RecordBatch` handles.
+    #
+    # ```
+    # session = Querious::Session.new
+    # registry = Querious::Metrics::QueryRegistry.new(max_entries: 500)
+    # batches, explain, record = registry.execute_with_metrics(session, "SELECT 1 AS n")
+    # puts "#{record.query_id}: #{record.output_rows} rows"
+    # batches.each(&.release)
+    # ```
     class QueryRegistry
       private struct Entry
         getter record : QueryRecord
@@ -376,17 +464,22 @@ module Querious
         end
       end
 
+      # Maximum number of query records retained before oldest entries are evicted.
       getter max_entries : Int32
 
       @mutex = Sync::Mutex.new
       @entries : Deque(Entry)
       @next_id = Atomic(Int64).new(0_i64)
 
+      # Creates a `QueryRegistry` retaining up to `max_entries` recent queries.
+      # Raises `ArgumentError` if `max_entries < 1`.
       def initialize(@max_entries : Int32 = 1_000)
         raise ArgumentError.new("max_entries must be >= 1") if @max_entries < 1
         @entries = Deque(Entry).new(Math.min(@max_entries, 64))
       end
 
+      # Appends `query_record` and its per-operator `snapshots` to the ring buffer,
+      # evicting the oldest entry if at capacity.
       def record(
         query_record : QueryRecord,
         snapshots : Array(MetricsSnapshot) = [] of MetricsSnapshot,
@@ -397,12 +490,15 @@ module Querious
         end
       end
 
+      # Returns all retained `QueryRecord`s in chronological order.
       def queries : Array(QueryRecord)
         @mutex.synchronize do
           @entries.map(&.record)
         end
       end
 
+      # Returns `{query_id, snapshot}` pairs for every retained operator snapshot
+      # across all queries in the registry.
       def all_snapshots : Array({String, MetricsSnapshot})
         @mutex.synchronize do
           out = [] of {String, MetricsSnapshot}
@@ -416,6 +512,8 @@ module Querious
         end
       end
 
+      # Returns the operator `MetricsSnapshot`s recorded for `query_id`, or an
+      # empty array if `query_id` is not present.
       def snapshots_for(query_id : String) : Array(MetricsSnapshot)
         @mutex.synchronize do
           @entries.each do |entry|
@@ -425,10 +523,12 @@ module Querious
         end
       end
 
+      # Returns the current number of stored query entries.
       def size : Int32
         @mutex.synchronize { @entries.size }
       end
 
+      # Removes all recorded queries and snapshots from the registry.
       def clear : Nil
         @mutex.synchronize { @entries.clear }
       end
@@ -438,6 +538,12 @@ module Querious
       # registry, and returns `{batches, explain_analyze_text, query_record}`.
       #
       # Caller owns the returned `RecordBatch`es and must `#release` them.
+      #
+      # ```
+      # batches, explain, rec = registry.execute_with_metrics(session, "SELECT 42 AS answer")
+      # puts "#{rec.query_id} (#{rec.state}) in #{Querious::Metrics.format_duration(rec.duration_ns)}"
+      # batches.each(&.release)
+      # ```
       def execute_with_metrics(
         session : Session,
         sql : String,

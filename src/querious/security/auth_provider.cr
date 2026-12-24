@@ -24,14 +24,22 @@ module Querious
 
     # Scoped static API key binding credentials to a tenant, project, roles, and scopes.
     struct ApiKeyEntry
+      # Raw API key secret string.
       getter key : String
+      # Default tenant identifier bound to this key.
       getter tenant_id : String
+      # Project identifier bound to this key.
       getter project_id : String
+      # Principal identifier (defaults to `"apikey:<tenant_id>"` when empty).
       getter principal : String
+      # RBAC roles granted to callers using this key.
       getter roles : Set(Role)
+      # Fine-grained scopes granted to callers using this key.
       getter scopes : Set(String)
+      # Whether callers using this key may override the tenant via request headers.
       getter? trusted_tenant_header : Bool
 
+      # Creates an `ApiKeyEntry`. Raises `ArgumentError` if `key` or `tenant_id` is empty.
       def initialize(
         @key : String,
         @tenant_id : String,
@@ -45,6 +53,8 @@ module Querious
         raise ArgumentError.new("tenant_id cannot be empty") if @tenant_id.strip.empty?
       end
 
+      # Materializes an authenticated `TenantContext` for this key, optionally scoped
+      # to `tenant_override`.
       def to_context(tenant_override : String? = nil) : TenantContext
         TenantContext.new(
           tenant_id: tenant_override || @tenant_id,
@@ -58,16 +68,27 @@ module Querious
 
     # Scoped hashed API key entry storing only the SHA-256 hex digest of the raw secret.
     struct HashedApiKeyEntry
+      # Unique key identifier (for example, `"key_..."`).
       getter key_id : String
+      # Lowercase SHA-256 hex digest of the raw API key secret.
       getter key_hash : String
+      # Default tenant identifier bound to this key.
       getter tenant_id : String
+      # Project identifier bound to this key.
       getter project_id : String
+      # Principal identifier (defaults to `"apikey:<key_id>"` when empty).
       getter principal : String
+      # RBAC roles granted to callers using this key.
       getter roles : Set(Role)
+      # Fine-grained scopes granted to callers using this key.
       getter scopes : Set(String)
+      # Whether callers using this key may override the tenant via request headers.
       getter? trusted_tenant_header : Bool
+      # Optional UTC expiration timestamp after which the key is rejected.
       getter expires_at : Time?
 
+      # Creates a `HashedApiKeyEntry`. Raises `ArgumentError` if `key_id`, `key_hash`,
+      # or `tenant_id` is blank.
       def initialize(
         @key_id : String,
         @key_hash : String,
@@ -85,6 +106,7 @@ module Querious
         @key_hash = @key_hash.downcase
       end
 
+      # Returns `true` if `#expires_at` is set and `now >= expires_at`.
       def expired?(now : Time = Time.utc) : Bool
         if exp = @expires_at
           now >= exp
@@ -93,6 +115,8 @@ module Querious
         end
       end
 
+      # Materializes an authenticated `TenantContext` for this hashed key, optionally
+      # scoped to `tenant_override`.
       def to_context(tenant_override : String? = nil) : TenantContext
         TenantContext.new(
           tenant_id: tenant_override || @tenant_id,
@@ -107,16 +131,27 @@ module Querious
     # Configuration for JWT validation (`HS256` via shared secret and/or
     # `RS256` / `ES256` via an OIDC/JWKS public-key provider).
     struct JwtConfig
+      # Shared HMAC-SHA256 secret for `HS256` tokens (may be empty if using `jwks_provider`).
       getter secret : String
+      # Optional `JwksProvider` for asymmetric `RS256` / `ES256` verification.
       getter jwks_provider : JwksProvider?
+      # Expected `iss` claim value, if issuer validation is enabled.
       getter issuer : String?
+      # Expected `aud` claim value, if audience validation is enabled.
       getter audience : String?
+      # Clock-skew leeway in seconds applied when checking `exp` and `nbf`.
       getter leeway_seconds : Int64
+      # Claim name containing the tenant identifier (defaults to `"tenant_id"`).
       getter tenant_claim : String
+      # Claim name containing the project identifier (defaults to `"project_id"`).
       getter project_claim : String
+      # Claim name containing RBAC roles (defaults to `"roles"`).
       getter roles_claim : String
+      # Claim name containing scopes (defaults to `"scopes"`, with `"scope"` fallback).
       getter scopes_claim : String
 
+      # Creates a `JwtConfig`. Raises `ArgumentError` if both `secret` is empty and
+      # `jwks_provider` is `nil`.
       def initialize(
         @secret : String = "",
         @issuer : String? = nil,
@@ -140,6 +175,16 @@ module Querious
     # - Strict `X-Scope-OrgID` / `X-Tenant-Id` header validation: NEVER trusts
     #   unauthenticated tenant headers; cross-tenant overrides are permitted ONLY
     #   for authenticated `Role::Admin` or explicitly trusted keys.
+    #
+    # ```
+    # auth = Querious::Security::AuthProvider.new
+    # auth.add_api_key("secret-123", tenant_id: "acme", roles: [Querious::Security::Role::Query])
+    # auth.configure_jwt(secret: "jwt-signing-secret", issuer: "querious")
+    #
+    # headers = HTTP::Headers{"Authorization" => "ApiKey secret-123"}
+    # ctx = auth.authenticate_http(headers, required_role: Querious::Security::Role::Query)
+    # ctx.tenant_id # => "acme"
+    # ```
     class AuthProvider
       # Immutable box holding `JwtConfig` plus precomputed HMAC-SHA256 ipad/opad
       # midstates for lock-free, zero-allocation HS256 JWT verification.
@@ -198,15 +243,18 @@ module Querious
       @jwt_config : JwtConfig? = nil
       @jwt_config_box : Atomic(JwtConfigBox?)
 
+      # Creates an `AuthProvider` with an optional initial `JwtConfig`.
       def initialize(@jwt_config : JwtConfig? = nil)
         initial_box = @jwt_config.try { |c| JwtConfigBox.new(c) }
         @jwt_config_box = Atomic(JwtConfigBox?).new(initial_box)
       end
 
+      # Returns the lowercase SHA-256 hex digest of `raw_key`.
       def self.hash_api_key(raw_key : String) : String
         Digest::SHA256.hexdigest(raw_key)
       end
 
+      # Registers (or replaces) a static plaintext API key scoped to `tenant_id` and `roles`.
       def add_api_key(
         key : String,
         tenant_id : String,
@@ -237,6 +285,8 @@ module Querious
         end
       end
 
+      # Removes a static plaintext API key using constant-time matching.
+      # Returns `true` if a matching key was removed.
       def remove_api_key(key : String) : Bool
         @mutex.write do
           before = @api_keys.size
@@ -245,6 +295,7 @@ module Querious
         end
       end
 
+      # Registers (or replaces by `key_id`) a static SHA-256 hashed API key entry.
       def add_hashed_api_key(
         key_id : String,
         key_hash : String,
@@ -279,6 +330,7 @@ module Querious
         end
       end
 
+      # Removes a static hashed API key by `key_id`. Returns `true` if removed.
       def remove_hashed_api_key(key_id : String) : Bool
         @mutex.write do
           before = @hashed_api_keys.size
@@ -296,6 +348,8 @@ module Querious
         end
       end
 
+      # Configures (or atomically replaces) JWT verification settings (`HS256` secret
+      # and/or `RS256`/`ES256` `JwksProvider`, issuer, audience, leeway, and claim names).
       def configure_jwt(
         secret : String = "",
         issuer : String? = nil,
@@ -325,6 +379,7 @@ module Querious
         end
       end
 
+      # Returns the active `JwtConfig`, or `nil` if JWT authentication is not configured.
       def jwt_config : JwtConfig?
         @jwt_config_box.get(:acquire).try(&.config)
       end
@@ -401,6 +456,17 @@ module Querious
       # Validates an `HS256`, `RS256`, or `ES256` JWT, checking signature,
       # `exp`, `nbf`, `iss`, `aud`, and extracting `tenant_id`, `project_id`,
       # `roles`, and `scopes`.
+      #
+      # ```
+      # auth = Querious::Security::AuthProvider.new
+      # auth.configure_jwt(secret: "my-secret", issuer: "querious")
+      # token = Querious::Security::AuthProvider.sign_jwt(
+      #   {"iss" => JSON::Any.new("querious"), "tenant_id" => JSON::Any.new("acme")},
+      #   "my-secret",
+      # )
+      # ctx = auth.authenticate_jwt(token)
+      # ctx.tenant_id # => "acme"
+      # ```
       def authenticate_jwt(
         token : String,
         requested_tenant : String? = nil,

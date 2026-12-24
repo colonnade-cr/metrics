@@ -23,7 +23,9 @@ module Querious
     # Persistence abstraction for dynamic multi-tenant control-plane state.
     # Implementations may store state in memory, local files, or shared object storage.
     abstract class ControlPlaneBackend
+      # Reads the raw serialized control-plane state snapshot, or `nil` if uninitialized.
       abstract def read_state : Bytes?
+      # Overwrites the persisted control-plane state with `data`.
       abstract def write_state(data : Bytes) : Nil
 
       # Optional versioned read for optimistic CAS concurrency.
@@ -53,14 +55,17 @@ module Querious
       @state : Bytes? = nil
       @version : Int64 = 0_i64
 
+      # Returns the current monotonically incremented state version.
       def version : Int64
         @mutex.read { @version }
       end
 
+      # Returns a defensive copy of the stored state bytes, or `nil` if empty.
       def read_state : Bytes?
         @mutex.read { @state.try(&.dup) }
       end
 
+      # Unconditionally stores a copy of `data` and increments `#version`.
       def write_state(data : Bytes) : Nil
         copy = data.dup
         @mutex.write do
@@ -69,6 +74,7 @@ module Querious
         end
       end
 
+      # Returns `{version, state_copy}` if state has been written, or `nil`.
       def read_state_versioned : {Int64, Bytes}?
         @mutex.read do
           if st = @state
@@ -79,6 +85,7 @@ module Querious
         end
       end
 
+      # Atomically updates state to `data` and `new_version` only if `#version == expected_version`.
       def write_state_cas(expected_version : Int64, new_version : Int64, data : Bytes) : Bool
         copy = data.dup
         @mutex.write do
@@ -93,17 +100,21 @@ module Querious
     # Crash-safe file-backed control-plane backend using temp-file + fsync + atomic rename
     # and flock-serialized version sidecar for atomic optimistic CAS across fibers and processes.
     class FileControlPlaneBackend < ControlPlaneBackend
+      # Filesystem path of the persisted control-plane JSON file.
       getter path : String
 
       @mutex = Sync::RWLock.new
 
+      # Creates a `FileControlPlaneBackend` storing state at `path`.
       def initialize(@path : String)
       end
 
+      # Reads the persisted state bytes from `#path`, or `nil` if the file does not exist.
       def read_state : Bytes?
         read_state_versioned.try(&.[1])
       end
 
+      # Reads `{version, bytes}` under a shared file lock, or `nil` if `#path` does not exist.
       def read_state_versioned : {Int64, Bytes}?
         @mutex.read do
           return nil unless File.exists?(@path)
@@ -116,6 +127,7 @@ module Querious
         end
       end
 
+      # Atomically writes `data` to `#path` and increments the version sidecar under an exclusive lock.
       def write_state(data : Bytes) : Nil
         @mutex.write do
           with_file_lock(exclusive: true) do
@@ -126,6 +138,8 @@ module Querious
         end
       end
 
+      # Atomically writes `data` and `new_version` under an exclusive file lock only if
+      # the on-disk version matches `expected_version`.
       def write_state_cas(expected_version : Int64, new_version : Int64, data : Bytes) : Bool
         @mutex.write do
           with_file_lock(exclusive: true) do
@@ -187,7 +201,9 @@ module Querious
 
     # Lifecycle status of a managed tenant.
     enum TenantStatus
+      # Tenant is active and its keys are synchronized to `AuthProvider`.
       Active
+      # Tenant is suspended and its keys are withheld from `AuthProvider`.
       Suspended
     end
 
@@ -195,16 +211,24 @@ module Querious
     struct TenantRecord
       include JSON::Serializable
 
+      # Unique tenant identifier.
       getter tenant_id : String
+      # Human-friendly tenant display name.
       getter display_name : String
+      # Lifecycle status (`Active` or `Suspended`).
       getter status : TenantStatus
+      # Optional per-tenant data retention override in seconds.
       getter retention_seconds : Int64?
+      # Optional per-tenant `TenantQuota` (`QuotaConfig`) override.
       getter quota_override : TenantQuota?
+      # UTC timestamp when this tenant was created.
       @[JSON::Field(converter: Querious::Security::AuditTimestampConverter)]
       getter created_at : Time
+      # UTC timestamp when this tenant record was last modified.
       @[JSON::Field(converter: Querious::Security::AuditTimestampConverter)]
       getter updated_at : Time
 
+      # Creates a `TenantRecord` with the given metadata and optional overrides.
       def initialize(
         @tenant_id : String,
         @display_name : String,
@@ -216,14 +240,17 @@ module Querious
       )
       end
 
+      # Returns `true` if `#status` is `TenantStatus::Active`.
       def active? : Bool
         @status.active?
       end
 
+      # Returns `true` if `#status` is `TenantStatus::Suspended`.
       def suspended? : Bool
         @status.suspended?
       end
 
+      # Returns `#retention_seconds` as a `Time::Span`, or `nil` if not overridden.
       def retention : Time::Span?
         @retention_seconds.try(&.seconds)
       end
@@ -234,23 +261,37 @@ module Querious
     struct ManagedApiKey
       include JSON::Serializable
 
+      # Unique managed API key identifier (for example, `"key_..."`).
       getter key_id : String
+      # Tenant identifier owning this key.
       getter tenant_id : String
+      # Human-readable label for this key.
       getter name : String
+      # Non-sensitive leading prefix of the issued secret for display/identification.
       getter key_prefix : String
+      # Lowercase SHA-256 hex digest of the issued raw secret.
       getter key_hash : String
+      # RBAC roles granted to this key.
       getter roles : Array(Role)
+      # Fine-grained scopes granted to this key.
       getter scopes : Array(String)
+      # Whether callers using this key may override the tenant via request headers.
       getter? trusted_tenant_header : Bool
+      # Project identifier bound to this key.
       getter project_id : String = "default"
+      # UTC timestamp when this key was created.
       @[JSON::Field(converter: Querious::Security::AuditTimestampConverter)]
       getter created_at : Time
+      # Optional UTC expiration timestamp.
       @[JSON::Field(converter: Querious::Security::AuditTimestampConverter)]
       getter expires_at : Time?
+      # Optional UTC revocation timestamp.
       @[JSON::Field(converter: Querious::Security::AuditTimestampConverter)]
       getter revoked_at : Time?
+      # Key ID of the predecessor key if this key was created via rotation.
       getter rotated_from : String?
 
+      # Creates a `ManagedApiKey` metadata record.
       def initialize(
         @key_id : String,
         @tenant_id : String,
@@ -268,10 +309,12 @@ module Querious
       )
       end
 
+      # Returns `true` if this key has been revoked (`#revoked_at` is set).
       def revoked? : Bool
         !@revoked_at.nil?
       end
 
+      # Returns `true` if `#expires_at` is set and `now >= expires_at`.
       def expired?(now : Time = Time.utc) : Bool
         if exp = @expires_at
           now >= exp
@@ -280,10 +323,12 @@ module Querious
         end
       end
 
+      # Returns `true` if this key is neither revoked nor expired at `now`.
       def active?(now : Time = Time.utc) : Bool
         !revoked? && !expired?(now)
       end
 
+      # Converts this managed key record into a `HashedApiKeyEntry` for `AuthProvider`.
       def to_hashed_entry : HashedApiKeyEntry
         role_set = Set(Role).new
         @roles.each { |r| role_set.add(r) }
@@ -331,14 +376,29 @@ module Querious
     # All mutating operations execute inside a retryable optimistic CAS commit loop
     # so concurrent admin changes across multiple cluster nodes merge cleanly with
     # zero lost updates.
+    #
+    # ```
+    # auth = Querious::Security::AuthProvider.new
+    # store = Querious::Security::ControlPlaneStore.new(auth_provider: auth)
+    # store.create_tenant("acme", display_name: "Acme Corp")
+    # key, raw_secret = store.create_api_key("acme", name: "ci", roles: [Querious::Security::Role::Ingest])
+    # ctx = auth.authenticate_api_key(raw_secret)
+    # ```
     class ControlPlaneStore
-      SECRET_PREFIX           = "sqk_"
+      # Prefix prepended to all generated managed API key secrets (`"sqk_"`).
+      SECRET_PREFIX = "sqk_"
+      # Default maximum optimistic CAS retry attempts before raising `CasConflictError`.
       DEFAULT_MAX_CAS_RETRIES = 8
 
+      # Underlying persistence backend storing versioned control-plane snapshots.
       getter backend : ControlPlaneBackend
+      # Optional `AuthProvider` automatically synchronized with active managed API keys.
       getter auth_provider : AuthProvider?
+      # Optional `QuotaEnforcer` automatically synchronized with tenant quota overrides.
       getter quota_enforcer : QuotaEnforcer?
+      # Optional `AuditLog` recording every tenant and API key mutation.
       getter audit_log : AuditLog?
+      # Maximum number of optimistic CAS retry attempts per mutation.
       getter max_cas_retries : Int32
 
       @mutex = Sync::RWLock.new
@@ -346,6 +406,8 @@ module Querious
       @api_keys = {} of String => ManagedApiKey
       @version : Int64 = 0_i64
 
+      # Creates a `ControlPlaneStore`, loads existing state from `backend`, and
+      # immediately syncs active keys and quota overrides to runtime components.
       def initialize(
         @backend : ControlPlaneBackend = MemoryControlPlaneBackend.new,
         @auth_provider : AuthProvider? = nil,
@@ -363,6 +425,8 @@ module Querious
 
       # --- Tenant CRUD ---
 
+      # Creates and persists a new `TenantRecord`, syncing overrides and recording an audit event.
+      # Raises `ControlPlaneError` if `tenant_id` already exists, or `ArgumentError` on invalid input.
       def create_tenant(
         tenant_id : String,
         display_name : String = "",
@@ -408,10 +472,12 @@ module Querious
         rec
       end
 
+      # Returns the `TenantRecord` for `tenant_id`, or `nil` if not found.
       def get_tenant(tenant_id : String) : TenantRecord?
         @mutex.read { @tenants[tenant_id]? }
       end
 
+      # Returns all tenants (optionally filtered by `status`), sorted by `tenant_id`.
       def list_tenants(status : TenantStatus? = nil) : Array(TenantRecord)
         @mutex.read do
           list = if st = status
@@ -423,6 +489,8 @@ module Querious
         end
       end
 
+      # Updates metadata, status, retention, or quota overrides for `tenant_id` via CAS.
+      # Raises `ControlPlaneError` if `tenant_id` does not exist.
       def update_tenant(
         tenant_id : String,
         display_name : String? = nil,
@@ -488,14 +556,17 @@ module Querious
         updated
       end
 
+      # Transitions `tenant_id` to `TenantStatus::Suspended`, removing its keys from `AuthProvider`.
       def suspend_tenant(tenant_id : String, actor : String = "system", now : Time = Time.utc) : TenantRecord
         update_tenant(tenant_id, status: TenantStatus::Suspended, actor: actor, now: now)
       end
 
+      # Transitions `tenant_id` to `TenantStatus::Active`, re-enabling its active keys.
       def activate_tenant(tenant_id : String, actor : String = "system", now : Time = Time.utc) : TenantRecord
         update_tenant(tenant_id, status: TenantStatus::Active, actor: actor, now: now)
       end
 
+      # Deletes `tenant_id` and all of its managed API keys. Returns `true` if deleted.
       def delete_tenant(tenant_id : String, actor : String = "system", now : Time = Time.utc) : Bool
         ts = now.to_utc
         deleted = commit_cas(ts) do |tenants, keys|
@@ -518,6 +589,7 @@ module Querious
         deleted
       end
 
+      # Returns the retention override `Time::Span` for `tenant_id`, or `nil` if unset.
       def tenant_retention(tenant_id : String) : Time::Span?
         @mutex.read do
           @tenants[tenant_id]?.try(&.retention)
@@ -526,6 +598,9 @@ module Querious
 
       # --- API Key Lifecycle ---
 
+      # Issues a new managed API key for `tenant_id` and returns `{managed_key, raw_secret}`.
+      # The raw secret is returned once and only its SHA-256 digest is persisted.
+      # Raises `ControlPlaneError` if `tenant_id` does not exist.
       def create_api_key(
         tenant_id : String,
         name : String,
@@ -585,6 +660,7 @@ module Querious
         {managed, raw_secret}
       end
 
+      # Returns managed API keys (optionally scoped to `tenant_id`), sorted by creation time.
       def list_api_keys(tenant_id : String? = nil) : Array(ManagedApiKey)
         @mutex.read do
           keys = if tid = tenant_id
@@ -596,10 +672,13 @@ module Querious
         end
       end
 
+      # Returns the `ManagedApiKey` metadata for `key_id`, or `nil` if not found.
       def get_api_key(key_id : String) : ManagedApiKey?
         @mutex.read { @api_keys[key_id]? }
       end
 
+      # Permanently revokes `key_id`, syncing the change to `AuthProvider` and recording an audit event.
+      # Raises `ControlPlaneError` if `key_id` is not found.
       def revoke_api_key(key_id : String, actor : String = "system", now : Time = Time.utc) : ManagedApiKey
         ts = now.to_utc
         revoked = commit_cas(ts) do |_tenants, keys|
@@ -642,6 +721,11 @@ module Querious
       # Rotates an existing API key by issuing a fresh secret with `rotated_from: key_id`.
       # If `grace_period` is positive, the old key remains valid until `now + grace_period`;
       # otherwise the old key is revoked immediately.
+      #
+      # ```
+      # new_key, new_secret = store.rotate_api_key(old_key.key_id, grace_period: 1.hour)
+      # new_key.rotated_from # => old_key.key_id
+      # ```
       def rotate_api_key(
         key_id : String,
         grace_period : Time::Span? = nil,
