@@ -1,8 +1,8 @@
 require "deque"
 require "sync"
-require "querious-engine"
+require "colonnade-engine"
 
-module Querious
+module Colonnade
   module Metrics
     # Formats a nanosecond duration into a concise human-readable string
     # (e.g., `420ns`, `12.50us`, `1.24ms`, `2.35s`).
@@ -43,7 +43,7 @@ module Querious
     # Point-in-time immutable snapshot of an operator's runtime metrics.
     #
     # ```
-    # metrics = Querious::Metrics::OperatorMetrics.new
+    # metrics = Colonnade::Metrics::OperatorMetrics.new
     # metrics.record_batch(128_i64)
     # snap = metrics.snapshot("FilterExec", partition: 0)
     # puts snap # => "rows=128, batches=1, compute=0ns, peak_mem=0B"
@@ -100,7 +100,7 @@ module Querious
     # Thread-safe atomic runtime telemetry counters for a physical operator.
     #
     # ```
-    # metrics = Querious::Metrics::OperatorMetrics.new
+    # metrics = Colonnade::Metrics::OperatorMetrics.new
     # metrics.record_batch(500_i64)
     # metrics.add_elapsed_compute_ns(250_000_i64)
     # snap = metrics.snapshot("ProjectionExec")
@@ -269,8 +269,8 @@ module Querious
     #
     # ```
     # phys = session.create_physical_plan(session.sql("SELECT 1 AS x"))
-    # instrumented = Querious::Metrics::InstrumentedExec.wrap(phys)
-    # batches = instrumented.execute(0, Querious::TaskContext.new(session.runtime_env)).collect_batches
+    # instrumented = Colonnade::Metrics::InstrumentedExec.wrap(phys)
+    # batches = instrumented.execute(0, Colonnade::TaskContext.new(session.runtime_env)).collect_batches
     # puts instrumented.explain_analyze
     # batches.each(&.release)
     # ```
@@ -449,8 +449,8 @@ module Querious
     # `MetricsSnapshot`s. Does not retain any off-GC `RecordBatch` handles.
     #
     # ```
-    # session = Querious::Session.new
-    # registry = Querious::Metrics::QueryRegistry.new(max_entries: 500)
+    # session = Colonnade::Session.new
+    # registry = Colonnade::Metrics::QueryRegistry.new(max_entries: 500)
     # batches, explain, record = registry.execute_with_metrics(session, "SELECT 1 AS n")
     # puts "#{record.query_id}: #{record.output_rows} rows"
     # batches.each(&.release)
@@ -541,7 +541,7 @@ module Querious
       #
       # ```
       # batches, explain, rec = registry.execute_with_metrics(session, "SELECT 42 AS answer")
-      # puts "#{rec.query_id} (#{rec.state}) in #{Querious::Metrics.format_duration(rec.duration_ns)}"
+      # puts "#{rec.query_id} (#{rec.state}) in #{Colonnade::Metrics.format_duration(rec.duration_ns)}"
       # batches.each(&.release)
       # ```
       def execute_with_metrics(

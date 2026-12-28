@@ -4,9 +4,9 @@ require "json"
 require "openssl/lib_crypto"
 require "sync"
 require "uri"
-require "querious-engine"
+require "colonnade-engine"
 
-module Querious
+module Colonnade
   module Security
     # :nodoc:
     module LibCryptoJwks
@@ -430,11 +430,11 @@ module Querious
     # with rate-limited unknown-`kid` refresh for seamless key rotation.
     #
     # ```
-    # jwks = Querious::Security::JwksProvider.new(
+    # jwks = Colonnade::Security::JwksProvider.new(
     #   jwks_url: "https://issuer.example.com/.well-known/jwks.json",
     #   refresh_interval: 5.minutes,
     # )
-    # auth = Querious::Security::AuthProvider.new
+    # auth = Colonnade::Security::AuthProvider.new
     # auth.configure_jwt(issuer: "https://issuer.example.com", jwks_provider: jwks)
     # ```
     class JwksProvider
@@ -672,7 +672,7 @@ module Querious
         begin
           response = client.get(uri.request_target)
           unless response.success?
-            raise Querious::Error.new("JWKS fetch failed for #{url}: HTTP #{response.status_code}")
+            raise Colonnade::Error.new("JWKS fetch failed for #{url}: HTTP #{response.status_code}")
           end
           response.body
         ensure
@@ -686,7 +686,7 @@ module Querious
     #
     # ```
     # claims = {"sub" => JSON::Any.new("svc-1"), "tenant_id" => JSON::Any.new("acme")}
-    # token = Querious::Security::AsymmetricJwt.sign_rs256(claims, rsa_private_pem, kid: "k1")
+    # token = Colonnade::Security::AsymmetricJwt.sign_rs256(claims, rsa_private_pem, kid: "k1")
     # ```
     module AsymmetricJwt
       # Signs `claims` using `RS256` (RSASSA-PKCS1-v1_5 with SHA-256) and `private_key_pem`.
@@ -744,26 +744,26 @@ module Querious
           raise ArgumentError.new("Failed to parse PEM private key") if pkey.null?
 
           ctx = LibCryptoJwks.evp_md_ctx_new
-          raise Querious::Error.new("Failed to allocate EVP_MD_CTX") if ctx.null?
+          raise Colonnade::Error.new("Failed to allocate EVP_MD_CTX") if ctx.null?
 
           md = LibCryptoJwks.evp_sha256
           if LibCryptoJwks.evp_digest_sign_init(ctx, nil, md, nil, pkey) != 1
-            raise Querious::Error.new("EVP_DigestSignInit failed")
+            raise Colonnade::Error.new("EVP_DigestSignInit failed")
           end
 
           input_slice = signing_input.to_slice
           if LibCryptoJwks.evp_digest_sign_update(ctx, input_slice.to_unsafe.as(Void*), input_slice.size.to_u64) != 1
-            raise Querious::Error.new("EVP_DigestSignUpdate failed")
+            raise Colonnade::Error.new("EVP_DigestSignUpdate failed")
           end
 
           sig_len = 0_u64
           if LibCryptoJwks.evp_digest_sign_final(ctx, Pointer(UInt8).null, pointerof(sig_len)) != 1 || sig_len == 0_u64
-            raise Querious::Error.new("EVP_DigestSignFinal size query failed")
+            raise Colonnade::Error.new("EVP_DigestSignFinal size query failed")
           end
 
           buf = Bytes.new(sig_len.to_i32)
           if LibCryptoJwks.evp_digest_sign_final(ctx, buf.to_unsafe, pointerof(sig_len)) != 1
-            raise Querious::Error.new("EVP_DigestSignFinal failed")
+            raise Colonnade::Error.new("EVP_DigestSignFinal failed")
           end
 
           buf[0, sig_len.to_i32]

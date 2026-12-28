@@ -1,11 +1,11 @@
 require "set"
 
-module Querious
+module Colonnade
   module Security
-    # Role-based access control roles for Querious multi-tenant endpoints.
+    # Role-based access control roles for Colonnade multi-tenant endpoints.
     #
     # ```
-    # role = Querious::Security::Role.parse?("writer") # => Querious::Security::Role::Ingest
+    # role = Colonnade::Security::Role.parse?("writer") # => Colonnade::Security::Role::Ingest
     # ```
     enum Role : UInt8
       # Permission to write/ingest telemetry data.
@@ -37,10 +37,10 @@ module Querious
     # continuous alerting/recording rules.
     #
     # ```
-    # ctx = Querious::Security::TenantContext.new(
+    # ctx = Colonnade::Security::TenantContext.new(
     #   tenant_id: "acme",
     #   principal: "svc-ingest",
-    #   roles: Set{Querious::Security::Role::Ingest, Querious::Security::Role::Query},
+    #   roles: Set{Colonnade::Security::Role::Ingest, Colonnade::Security::Role::Query},
     # )
     # ctx.can_ingest? # => true
     # ctx.admin?      # => false

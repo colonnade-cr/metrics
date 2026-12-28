@@ -1,7 +1,7 @@
 require "json"
 require "sync"
 
-module Querious
+module Colonnade
   module Security
     # Immutable point-in-time billing & telemetry usage snapshot for one tenant.
     struct TenantUsageSnapshot
@@ -59,7 +59,7 @@ module Querious
     # to Prometheus exposition text and JSON billing summaries.
     #
     # ```
-    # meter = Querious::Security::UsageMeter.new
+    # meter = Colonnade::Security::UsageMeter.new
     # meter.record_ingest("acme", bytes: 4096_i64, spans: 25_i64)
     # meter.record_query("acme", queried_bytes: 1024_i64)
     # puts meter.to_prometheus
@@ -170,14 +170,14 @@ module Querious
       def to_prometheus : String
         snaps = snapshots
         String.build do |io|
-          write_prom_metric(io, "querious_tenant_ingested_bytes_total", "counter", "Total bytes ingested per tenant.", snaps, &.ingested_bytes)
-          write_prom_metric(io, "querious_tenant_ingested_spans_total", "counter", "Total trace spans ingested per tenant.", snaps, &.ingested_spans)
-          write_prom_metric(io, "querious_tenant_ingested_logs_total", "counter", "Total log records ingested per tenant.", snaps, &.ingested_logs)
-          write_prom_metric(io, "querious_tenant_ingested_datapoints_total", "counter", "Total metric datapoints ingested per tenant.", snaps, &.ingested_datapoints)
-          write_prom_metric(io, "querious_tenant_ingested_profiles_total", "counter", "Total profile samples ingested per tenant.", snaps, &.ingested_profiles)
-          write_prom_metric(io, "querious_tenant_stored_cold_bytes", "gauge", "Current cold storage bytes retained per tenant.", snaps, &.stored_cold_bytes)
-          write_prom_metric(io, "querious_tenant_queried_bytes_total", "counter", "Total bytes scanned/queried per tenant.", snaps, &.queried_bytes)
-          write_prom_metric(io, "querious_tenant_queries_total", "counter", "Total queries executed per tenant.", snaps, &.query_count)
+          write_prom_metric(io, "colonnade_tenant_ingested_bytes_total", "counter", "Total bytes ingested per tenant.", snaps, &.ingested_bytes)
+          write_prom_metric(io, "colonnade_tenant_ingested_spans_total", "counter", "Total trace spans ingested per tenant.", snaps, &.ingested_spans)
+          write_prom_metric(io, "colonnade_tenant_ingested_logs_total", "counter", "Total log records ingested per tenant.", snaps, &.ingested_logs)
+          write_prom_metric(io, "colonnade_tenant_ingested_datapoints_total", "counter", "Total metric datapoints ingested per tenant.", snaps, &.ingested_datapoints)
+          write_prom_metric(io, "colonnade_tenant_ingested_profiles_total", "counter", "Total profile samples ingested per tenant.", snaps, &.ingested_profiles)
+          write_prom_metric(io, "colonnade_tenant_stored_cold_bytes", "gauge", "Current cold storage bytes retained per tenant.", snaps, &.stored_cold_bytes)
+          write_prom_metric(io, "colonnade_tenant_queried_bytes_total", "counter", "Total bytes scanned/queried per tenant.", snaps, &.queried_bytes)
+          write_prom_metric(io, "colonnade_tenant_queries_total", "counter", "Total queries executed per tenant.", snaps, &.query_count)
         end
       end
 
