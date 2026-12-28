@@ -46,7 +46,7 @@ private module TlsSpecHelper
   end
 end
 
-private class LegacyUnversionedBackend < Querious::Security::ControlPlaneBackend
+private class LegacyUnversionedBackend < Colonnade::Security::ControlPlaneBackend
   @data : Bytes? = nil
 
   def read_state : Bytes?
@@ -58,8 +58,8 @@ private class LegacyUnversionedBackend < Querious::Security::ControlPlaneBackend
   end
 end
 
-private class AlwaysConflictingCasBackend < Querious::Security::ControlPlaneBackend
-  @inner = Querious::Security::MemoryControlPlaneBackend.new
+private class AlwaysConflictingCasBackend < Colonnade::Security::ControlPlaneBackend
+  @inner = Colonnade::Security::MemoryControlPlaneBackend.new
 
   def read_state : Bytes?
     @inner.read_state
@@ -81,11 +81,11 @@ end
 describe "ControlPlaneStore Optimistic CAS & ReloadableTlsContext" do
   describe "ControlPlaneStore optimistic CAS concurrency" do
     it "merges concurrent mutations across two stores sharing a MemoryControlPlaneBackend with zero lost updates" do
-      backend = Querious::Security::MemoryControlPlaneBackend.new
-      auth_a = Querious::Security::AuthProvider.new
-      auth_b = Querious::Security::AuthProvider.new
-      store_a = Querious::Security::ControlPlaneStore.new(backend: backend, auth_provider: auth_a)
-      store_b = Querious::Security::ControlPlaneStore.new(backend: backend, auth_provider: auth_b)
+      backend = Colonnade::Security::MemoryControlPlaneBackend.new
+      auth_a = Colonnade::Security::AuthProvider.new
+      auth_b = Colonnade::Security::AuthProvider.new
+      store_a = Colonnade::Security::ControlPlaneStore.new(backend: backend, auth_provider: auth_a)
+      store_b = Colonnade::Security::ControlPlaneStore.new(backend: backend, auth_provider: auth_b)
 
       store_a.create_tenant("acme", display_name: "Acme")
       store_a.version.should eq(1_i64)
@@ -93,12 +93,12 @@ describe "ControlPlaneStore Optimistic CAS & ReloadableTlsContext" do
       store_b.version.should eq(1_i64)
 
       # Store A commits v2 while Store B still holds stale v1
-      key_a, secret_a = store_a.create_api_key("acme", "key-from-a", [Querious::Security::Role::Query])
+      key_a, secret_a = store_a.create_api_key("acme", "key-from-a", [Colonnade::Security::Role::Query])
       store_a.version.should eq(2_i64)
       store_b.version.should eq(1_i64)
 
       # Store B creates key-from-b from stale v1 -> CAS conflict -> reloads v2 -> merges -> commits v3
-      key_b, secret_b = store_b.create_api_key("acme", "key-from-b", [Querious::Security::Role::Ingest])
+      key_b, secret_b = store_b.create_api_key("acme", "key-from-b", [Colonnade::Security::Role::Ingest])
       store_b.version.should eq(3_i64)
 
       # Both keys must exist in Store B immediately, and in Store A after reload!
@@ -108,22 +108,22 @@ describe "ControlPlaneStore Optimistic CAS & ReloadableTlsContext" do
       store_a.list_api_keys("acme").map(&.key_id).sort.should eq([key_a.key_id, key_b.key_id].sort)
 
       # Both AuthProviders authenticate both secrets
-      auth_a.authenticate_http(HTTP::Headers{"Authorization" => "Bearer #{secret_a}"}, Querious::Security::Role::Query).tenant_id.should eq("acme")
-      auth_a.authenticate_http(HTTP::Headers{"Authorization" => "Bearer #{secret_b}"}, Querious::Security::Role::Ingest).tenant_id.should eq("acme")
-      auth_b.authenticate_http(HTTP::Headers{"Authorization" => "Bearer #{secret_a}"}, Querious::Security::Role::Query).tenant_id.should eq("acme")
-      auth_b.authenticate_http(HTTP::Headers{"Authorization" => "Bearer #{secret_b}"}, Querious::Security::Role::Ingest).tenant_id.should eq("acme")
+      auth_a.authenticate_http(HTTP::Headers{"Authorization" => "Bearer #{secret_a}"}, Colonnade::Security::Role::Query).tenant_id.should eq("acme")
+      auth_a.authenticate_http(HTTP::Headers{"Authorization" => "Bearer #{secret_b}"}, Colonnade::Security::Role::Ingest).tenant_id.should eq("acme")
+      auth_b.authenticate_http(HTTP::Headers{"Authorization" => "Bearer #{secret_a}"}, Colonnade::Security::Role::Query).tenant_id.should eq("acme")
+      auth_b.authenticate_http(HTTP::Headers{"Authorization" => "Bearer #{secret_b}"}, Colonnade::Security::Role::Ingest).tenant_id.should eq("acme")
     end
 
     it "handles concurrent parallel fibers across two stores on FileControlPlaneBackend with zero lost updates" do
-      tmp_dir = File.join(Dir.tempdir, "querious-cp-cas-spec-#{Random::Secure.hex(6)}")
+      tmp_dir = File.join(Dir.tempdir, "colonnade-cp-cas-spec-#{Random::Secure.hex(6)}")
       FileUtils.mkdir_p(tmp_dir)
       begin
         state_path = File.join(tmp_dir, "control_plane.json")
-        backend_a = Querious::Security::FileControlPlaneBackend.new(state_path)
-        backend_b = Querious::Security::FileControlPlaneBackend.new(state_path)
+        backend_a = Colonnade::Security::FileControlPlaneBackend.new(state_path)
+        backend_b = Colonnade::Security::FileControlPlaneBackend.new(state_path)
 
-        store_a = Querious::Security::ControlPlaneStore.new(backend: backend_a, max_cas_retries: 20)
-        store_b = Querious::Security::ControlPlaneStore.new(backend: backend_b, max_cas_retries: 20)
+        store_a = Colonnade::Security::ControlPlaneStore.new(backend: backend_a, max_cas_retries: 20)
+        store_b = Colonnade::Security::ControlPlaneStore.new(backend: backend_b, max_cas_retries: 20)
 
         store_a.create_tenant("beta")
         store_b.reload!
@@ -131,11 +131,11 @@ describe "ControlPlaneStore Optimistic CAS & ReloadableTlsContext" do
         done = Channel(String).new(8)
         4.times do |i|
           spawn do
-            k, _ = store_a.create_api_key("beta", "a-key-#{i}", [Querious::Security::Role::Query])
+            k, _ = store_a.create_api_key("beta", "a-key-#{i}", [Colonnade::Security::Role::Query])
             done.send(k.key_id)
           end
           spawn do
-            k, _ = store_b.create_api_key("beta", "b-key-#{i}", [Querious::Security::Role::Ingest])
+            k, _ = store_b.create_api_key("beta", "b-key-#{i}", [Colonnade::Security::Role::Ingest])
             done.send(k.key_id)
           end
         end
@@ -153,33 +153,33 @@ describe "ControlPlaneStore Optimistic CAS & ReloadableTlsContext" do
     end
 
     it "raises CasConflictError when max_cas_retries is exhausted and stays backward-compatible with legacy backends" do
-      conflict_store = Querious::Security::ControlPlaneStore.new(
+      conflict_store = Colonnade::Security::ControlPlaneStore.new(
         backend: AlwaysConflictingCasBackend.new,
         max_cas_retries: 2,
       )
-      expect_raises(Querious::Security::CasConflictError, /CAS conflict/) do
+      expect_raises(Colonnade::Security::CasConflictError, /CAS conflict/) do
         conflict_store.create_tenant("doomed")
       end
 
       legacy_backend = LegacyUnversionedBackend.new
-      legacy_store = Querious::Security::ControlPlaneStore.new(backend: legacy_backend)
+      legacy_store = Colonnade::Security::ControlPlaneStore.new(backend: legacy_backend)
       legacy_store.create_tenant("legacy")
-      key, _ = legacy_store.create_api_key("legacy", "k1", [Querious::Security::Role::Query])
+      key, _ = legacy_store.create_api_key("legacy", "k1", [Colonnade::Security::Role::Query])
 
-      legacy_store2 = Querious::Security::ControlPlaneStore.new(backend: legacy_backend)
+      legacy_store2 = Colonnade::Security::ControlPlaneStore.new(backend: legacy_backend)
       legacy_store2.get_tenant("legacy").should_not be_nil
       legacy_store2.get_api_key(key.key_id).should_not be_nil
     end
   end
 
-  describe Querious::Security::ReloadableTlsContext do
+  describe Colonnade::Security::ReloadableTlsContext do
     it "loads a real cert+key, hot-reloads on disk rotation, preserves previous context on corrupt files, and supports watcher" do
-      tmp_dir = File.join(Dir.tempdir, "querious-tls-spec-#{Random::Secure.hex(6)}")
+      tmp_dir = File.join(Dir.tempdir, "colonnade-tls-spec-#{Random::Secure.hex(6)}")
       FileUtils.mkdir_p(tmp_dir)
       begin
-        cert1, key1 = TlsSpecHelper.generate_self_signed_cert(tmp_dir, "v1", "v1.querious.test")
-        cert2, key2 = TlsSpecHelper.generate_self_signed_cert(tmp_dir, "v2", "v2.querious.test")
-        cert3, key3 = TlsSpecHelper.generate_self_signed_cert(tmp_dir, "v3", "v3.querious.test")
+        cert1, key1 = TlsSpecHelper.generate_self_signed_cert(tmp_dir, "v1", "v1.colonnade.test")
+        cert2, key2 = TlsSpecHelper.generate_self_signed_cert(tmp_dir, "v2", "v2.colonnade.test")
+        cert3, key3 = TlsSpecHelper.generate_self_signed_cert(tmp_dir, "v3", "v3.colonnade.test")
 
         live_cert = File.join(tmp_dir, "live.crt")
         live_key = File.join(tmp_dir, "live.key")
@@ -187,7 +187,7 @@ describe "ControlPlaneStore Optimistic CAS & ReloadableTlsContext" do
         FileUtils.cp(key1, live_key)
 
         callback_count = Atomic(Int32).new(0)
-        rtls = Querious::Security::ReloadableTlsContext.new(
+        rtls = Colonnade::Security::ReloadableTlsContext.new(
           cert_path: live_cert,
           key_path: live_key,
           alpn_protocols: ["h2"],
@@ -201,7 +201,7 @@ describe "ControlPlaneStore Optimistic CAS & ReloadableTlsContext" do
         # Bind a live ReloadableTlsServer on an ephemeral port
         tcp_server = TCPServer.new("127.0.0.1", 0)
         port = tcp_server.local_address.port
-        tls_server = Querious::Security::ReloadableTlsServer.new(tcp_server, rtls)
+        tls_server = Colonnade::Security::ReloadableTlsServer.new(tcp_server, rtls)
         running = Atomic(Bool).new(true)
         accept_done = Channel(Nil).new(1)
         spawn do
@@ -285,11 +285,11 @@ describe "ControlPlaneStore Optimistic CAS & ReloadableTlsContext" do
     end
 
     it "builds per-protocol ALPN TLS contexts via build_context_for without advertising h2 on HTTP/1.1" do
-      tmp_dir = File.tempname("querious-tls-alpn")
+      tmp_dir = File.tempname("colonnade-tls-alpn")
       Dir.mkdir_p(tmp_dir)
       begin
         cert1, key1 = TlsSpecHelper.generate_self_signed_cert(tmp_dir, "alpn", "alpn.local")
-        rtls = Querious::Security::ReloadableTlsContext.new(
+        rtls = Colonnade::Security::ReloadableTlsContext.new(
           cert_path: cert1,
           key_path: key1,
           alpn_protocols: ["h2"],
@@ -298,7 +298,7 @@ describe "ControlPlaneStore Optimistic CAS & ReloadableTlsContext" do
         http1_ctx = rtls.build_context_for(["http/1.1"])
         tcp = TCPServer.new("127.0.0.1", 0)
         port = tcp.local_address.port
-        tls_server = Querious::Security::ReloadableTlsServer.new(tcp, http1_ctx)
+        tls_server = Colonnade::Security::ReloadableTlsServer.new(tcp, http1_ctx)
         done = Channel(Nil).new(1)
         spawn do
           begin

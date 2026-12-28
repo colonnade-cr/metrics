@@ -5,7 +5,7 @@ require "json"
 require "sync"
 require "./fast_sha256"
 
-module Querious
+module Colonnade
   module Security
     # JSON converter preserving UTC RFC3339 microsecond timestamps so
     # tamper-evident audit hashes verify identically before and after JSONL round-trips.
@@ -28,7 +28,7 @@ module Querious
       # Monotonically increasing sequence number within the audit log.
       getter seq : Int64
       # UTC event timestamp truncated to microsecond precision.
-      @[JSON::Field(converter: Querious::Security::AuditTimestampConverter)]
+      @[JSON::Field(converter: Colonnade::Security::AuditTimestampConverter)]
       getter timestamp : Time
       # Audited operation name (for example, `"tenant.create"` or `"key.rotate"`).
       getter action : String
@@ -133,10 +133,10 @@ module Querious
     # optional durable `AuditSink`.
     #
     # ```
-    # log = Querious::Security::AuditLog.new
+    # log = Colonnade::Security::AuditLog.new
     # log.record(action: "key.create", actor: "admin", tenant_id: "acme", resource: "apikey:1")
     # entries = log.recent(10)
-    # Querious::Security::AuditLog.verify_chain(entries) # => true
+    # Colonnade::Security::AuditLog.verify_chain(entries) # => true
     # ```
     class AuditLog
       # Initial `prev_hash` value (64 hex zeros) used before the first audit entry.
@@ -284,9 +284,9 @@ module Querious
       # `initial_prev_hash` with strictly consecutive sequence numbers and unmodified payloads.
       #
       # ```
-      # log = Querious::Security::AuditLog.new
+      # log = Colonnade::Security::AuditLog.new
       # log.record(action: "tenant.create", actor: "admin", tenant_id: "acme")
-      # Querious::Security::AuditLog.verify_chain(log.recent(10)) # => true
+      # Colonnade::Security::AuditLog.verify_chain(log.recent(10)) # => true
       # ```
       def self.verify_chain(
         entries : Array(AuditEntry),

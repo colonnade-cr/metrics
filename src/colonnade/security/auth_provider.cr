@@ -6,20 +6,20 @@ require "http/headers"
 require "json"
 require "openssl/hmac"
 require "sync"
-require "querious-engine"
+require "colonnade-engine"
 require "./fast_sha256"
 require "./tenant_context"
 require "./jwks"
 
-module Querious
+module Colonnade
   module Security
     # Raised when caller credentials are missing, malformed, expired, or invalid (HTTP 401).
-    class AuthenticationError < Querious::Error
+    class AuthenticationError < Colonnade::Error
     end
 
     # Raised when an authenticated principal lacks required roles/scopes or attempts
     # unauthorized cross-tenant access (HTTP 403).
-    class AuthorizationError < Querious::Error
+    class AuthorizationError < Colonnade::Error
     end
 
     # Scoped static API key binding credentials to a tenant, project, roles, and scopes.
@@ -177,12 +177,12 @@ module Querious
     #   for authenticated `Role::Admin` or explicitly trusted keys.
     #
     # ```
-    # auth = Querious::Security::AuthProvider.new
-    # auth.add_api_key("secret-123", tenant_id: "acme", roles: [Querious::Security::Role::Query])
-    # auth.configure_jwt(secret: "jwt-signing-secret", issuer: "querious")
+    # auth = Colonnade::Security::AuthProvider.new
+    # auth.add_api_key("secret-123", tenant_id: "acme", roles: [Colonnade::Security::Role::Query])
+    # auth.configure_jwt(secret: "jwt-signing-secret", issuer: "colonnade")
     #
     # headers = HTTP::Headers{"Authorization" => "ApiKey secret-123"}
-    # ctx = auth.authenticate_http(headers, required_role: Querious::Security::Role::Query)
+    # ctx = auth.authenticate_http(headers, required_role: Colonnade::Security::Role::Query)
     # ctx.tenant_id # => "acme"
     # ```
     class AuthProvider
@@ -458,10 +458,10 @@ module Querious
       # `roles`, and `scopes`.
       #
       # ```
-      # auth = Querious::Security::AuthProvider.new
-      # auth.configure_jwt(secret: "my-secret", issuer: "querious")
-      # token = Querious::Security::AuthProvider.sign_jwt(
-      #   {"iss" => JSON::Any.new("querious"), "tenant_id" => JSON::Any.new("acme")},
+      # auth = Colonnade::Security::AuthProvider.new
+      # auth.configure_jwt(secret: "my-secret", issuer: "colonnade")
+      # token = Colonnade::Security::AuthProvider.sign_jwt(
+      #   {"iss" => JSON::Any.new("colonnade"), "tenant_id" => JSON::Any.new("acme")},
       #   "my-secret",
       # )
       # ctx = auth.authenticate_jwt(token)

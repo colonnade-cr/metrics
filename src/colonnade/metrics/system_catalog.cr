@@ -1,7 +1,7 @@
-require "querious-engine"
+require "colonnade-engine"
 require "./execution_metrics"
 
-module Querious
+module Colonnade
   class Session
     # Yields every registered `{catalog_name, catalog_provider}` pair.
     def each_catalog(& : String, CatalogProvider ->) : Nil
@@ -148,7 +148,7 @@ module Querious
     # schema, and table registered in a `Session`.
     #
     # ```
-    # session = Querious::Session.new
+    # session = Colonnade::Session.new
     # session.register_system_schema
     # batches = session.collect(session.sql("SELECT catalog_name, table_name FROM system.tables"))
     # batches.each(&.release)

@@ -1,8 +1,8 @@
 require "http/server"
 require "./spec_helper"
 
-private def make_service_metrics_session(pool : Arrow::MemoryPool, err_rate : Float64) : {Querious::Session, Arrow::RecordBatch}
-  session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+private def make_service_metrics_session(pool : Arrow::MemoryPool, err_rate : Float64) : {Colonnade::Session, Arrow::RecordBatch}
+  session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
   schema = Arrow::Schema.new([
     Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: false),
     Arrow::Field.new("error_rate", Arrow::DataType.float64, nullable: false),
@@ -16,14 +16,14 @@ private def make_service_metrics_session(pool : Arrow::MemoryPool, err_rate : Fl
   {session, batch}
 end
 
-describe Querious::Rules do
+describe Colonnade::Rules do
   it "evaluates RecordingRules and materializes results into a queryable target table" do
     pool = Arrow::MemoryPool.new
     session, batch = make_service_metrics_session(pool, 0.15)
-    engine = Querious::Rules::RulesEngine.new(session, pool: pool)
+    engine = Colonnade::Rules::RulesEngine.new(session, pool: pool)
 
     begin
-      rule = Querious::Rules::RecordingRule.new(
+      rule = Colonnade::Rules::RecordingRule.new(
         name: "high_error_services",
         sql: "SELECT service, error_rate FROM service_health WHERE error_rate > 0.05",
         target_table: "recorded_high_errors",
@@ -53,7 +53,7 @@ describe Querious::Rules do
     pool = Arrow::MemoryPool.new
     session, batch = make_service_metrics_session(pool, 0.25)
 
-    received_findings = [] of Querious::Rules::AlertFinding
+    received_findings = [] of Colonnade::Rules::AlertFinding
     webhook_payloads = [] of String
 
     # Local HTTP server simulating a Slack webhook endpoint
@@ -66,15 +66,15 @@ describe Querious::Rules do
     spawn { webhook_server.listen rescue nil }
     Fiber.yield
 
-    engine = Querious::Rules::RulesEngine.new(session, pool: pool)
+    engine = Colonnade::Rules::RulesEngine.new(session, pool: pool)
     engine.on_finding { |f| received_findings << f }
-    engine.add_sink(Querious::Rules::WebhookAlertSink.new("http://127.0.0.1:#{addr.port}/hook", format: :slack))
+    engine.add_sink(Colonnade::Rules::WebhookAlertSink.new("http://127.0.0.1:#{addr.port}/hook", format: :slack))
 
     begin
-      rule = Querious::Rules::AlertRule.new(
+      rule = Colonnade::Rules::AlertRule.new(
         name: "HighErrorRate",
         sql: "SELECT service, error_rate FROM service_health",
-        condition: Querious::Rules::AlertCondition.threshold("error_rate", Querious::Rules::ComparisonOp::GreaterThan, 0.10),
+        condition: Colonnade::Rules::AlertCondition.threshold("error_rate", Colonnade::Rules::ComparisonOp::GreaterThan, 0.10),
         interval: 10.seconds,
         for_duration: 60.seconds,
         severity: "critical",
@@ -89,27 +89,27 @@ describe Querious::Rules do
       # Evaluation 1: enters Pending (for_duration = 60s not yet elapsed)
       res1 = engine.evaluate_alert_rule(rule, at: t0)
       res1.size.should eq(1)
-      res1[0].state.should eq(Querious::Rules::AlertState::Pending)
+      res1[0].state.should eq(Colonnade::Rules::AlertState::Pending)
       res1[0].labels["service"].should eq("checkout")
       received_findings.should be_empty
 
       # Evaluation 2 (30s later): still Pending
       res2 = engine.evaluate_alert_rule(rule, at: t0 + 30.seconds)
-      res2[0].state.should eq(Querious::Rules::AlertState::Pending)
+      res2[0].state.should eq(Colonnade::Rules::AlertState::Pending)
       received_findings.should be_empty
 
       # Evaluation 3 (65s later): transitions to Firing and notifies sinks once
       res3 = engine.evaluate_alert_rule(rule, at: t0 + 65.seconds)
-      res3[0].state.should eq(Querious::Rules::AlertState::Firing)
+      res3[0].state.should eq(Colonnade::Rules::AlertState::Firing)
       received_findings.size.should eq(1)
-      received_findings[0].state.should eq(Querious::Rules::AlertState::Firing)
+      received_findings[0].state.should eq(Colonnade::Rules::AlertState::Firing)
       webhook_payloads.size.should eq(1)
       slack_json = JSON.parse(webhook_payloads[0])
       slack_json["text"].as_s.should contain("[FIRING][CRITICAL] HighErrorRate")
 
       # Evaluation 4 (75s later): still Firing -> fingerprint deduplication suppresses repeat notification
       res4 = engine.evaluate_alert_rule(rule, at: t0 + 75.seconds)
-      res4[0].state.should eq(Querious::Rules::AlertState::Firing)
+      res4[0].state.should eq(Colonnade::Rules::AlertState::Firing)
       res4[0].fingerprint.should eq(res3[0].fingerprint)
       received_findings.size.should eq(1)
 
@@ -123,33 +123,33 @@ describe Querious::Rules do
       begin
         res5 = engine.evaluate_alert_rule(rule, at: t0 + 90.seconds)
         res5.size.should eq(1)
-        res5[0].state.should eq(Querious::Rules::AlertState::Resolved)
+        res5[0].state.should eq(Colonnade::Rules::AlertState::Resolved)
         received_findings.size.should eq(2)
-        received_findings[1].state.should eq(Querious::Rules::AlertState::Resolved)
+        received_findings[1].state.should eq(Colonnade::Rules::AlertState::Resolved)
       ensure
         batch2.release
       end
 
       # Re-trigger under an active regex Silence -> state becomes Firing, but notification is suppressed
       session.register_batches("service_health", batch.schema, [batch])
-      silence = Querious::Rules::Silence.new(
+      silence = Colonnade::Rules::Silence.new(
         id: "sil-1",
-        matchers: [Querious::Rules::LabelMatcher.new("service", "^check.*", is_regex: true)],
+        matchers: [Colonnade::Rules::LabelMatcher.new("service", "^check.*", is_regex: true)],
         starts_at: t0 + 100.seconds,
         ends_at: t0 + 300.seconds,
       )
       engine.add_silence(silence)
 
-      instant_rule = Querious::Rules::AlertRule.new(
+      instant_rule = Colonnade::Rules::AlertRule.new(
         name: "InstantCheckoutAlert",
         sql: "SELECT service, error_rate FROM service_health",
-        condition: Querious::Rules::AlertCondition.threshold("error_rate", Querious::Rules::ComparisonOp::GreaterThan, 0.10),
+        condition: Colonnade::Rules::AlertCondition.threshold("error_rate", Colonnade::Rules::ComparisonOp::GreaterThan, 0.10),
         for_duration: Time::Span.zero,
         group_by_columns: ["service"],
       )
       engine.add_alert_rule(instant_rule)
       silenced_res = engine.evaluate_alert_rule(instant_rule, at: t0 + 120.seconds)
-      silenced_res[0].state.should eq(Querious::Rules::AlertState::Firing)
+      silenced_res[0].state.should eq(Colonnade::Rules::AlertState::Firing)
       silenced_res[0].silenced?.should be_true
       received_findings.size.should eq(2) # no new notification sent while silenced
     ensure
@@ -174,20 +174,20 @@ describe Querious::Rules do
         ] of Arrow::ColumnArray)
       end
 
-      table = Querious::Rules::MaterializedTargetTable.new(schema, max_batches: 2)
+      table = Colonnade::Rules::MaterializedTargetTable.new(schema, max_batches: 2)
       begin
         # Seed 2 batches
         table.append([make_batch.call(1_i64), make_batch.call(3_i64)])
         table.batch_count.should eq(2)
 
         # 1. Deterministic eviction while scan is in flight (between scan & execute, and during stream drain)
-        plan = table.scan(nil, [] of Querious::LogicalExpr, nil)
+        plan = table.scan(nil, [] of Colonnade::LogicalExpr, nil)
 
         # Evict BOTH original batches from the table BEFORE executing the scan!
         table.append([make_batch.call(100_i64), make_batch.call(200_i64), make_batch.call(300_i64)])
         table.batch_count.should eq(2)
 
-        ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         stream = plan.execute(0, ctx)
         seen_ids = [] of Int64
         seen_msgs = [] of String
@@ -207,7 +207,7 @@ describe Querious::Rules do
         seen_msgs[3].should eq("payload-long-string-4")
 
         # 2. Early stream close deterministically releases retained snapshot batches
-        early_plan = table.scan(nil, [] of Querious::LogicalExpr, nil)
+        early_plan = table.scan(nil, [] of Colonnade::LogicalExpr, nil)
         early_stream = early_plan.execute(0, ctx)
         first_msg = early_stream.next_message
         first_msg.as(Arrow::RecordBatch).release
@@ -227,7 +227,7 @@ describe Querious::Rules do
         4.times do
           spawn do
             20.times do
-              p = table.scan(nil, [] of Querious::LogicalExpr, nil)
+              p = table.scan(nil, [] of Colonnade::LogicalExpr, nil)
               s = p.execute(0, ctx)
               s.each_batch do |b|
                 b["id"].as(Arrow::Int64Array).length.should eq(2)
@@ -249,15 +249,15 @@ describe Querious::Rules do
   it "isolates alert rules, recording rules, silences, getters, and materialized tables per tenant and refuses core signal table names" do
     with_checked_pool do |pool|
       session, batch = make_service_metrics_session(pool, 0.25)
-      engine = Querious::Rules::RulesEngine.new(session, pool: pool)
-      notified = [] of Querious::Rules::AlertFinding
+      engine = Colonnade::Rules::RulesEngine.new(session, pool: pool)
+      notified = [] of Colonnade::Rules::AlertFinding
       engine.on_finding { |f| notified << f }
 
       begin
         # 1. Core signal table names MUST be refused (case-insensitive)
         ["spans", "logs", "metrics", "datapoints", "series", "resources", "scopes", "SPANS", "Logs"].each do |core_name|
           expect_raises(ArgumentError, /core signal table/) do
-            Querious::Rules::RecordingRule.new(
+            Colonnade::Rules::RecordingRule.new(
               name: "bad_rule_#{core_name}",
               sql: "SELECT service, error_rate FROM service_health",
               target_table: core_name,
@@ -266,26 +266,26 @@ describe Querious::Rules do
         end
 
         # 2. Same rule name across tenants MUST NOT overwrite or delete each other!
-        alert_a = Querious::Rules::AlertRule.new(
+        alert_a = Colonnade::Rules::AlertRule.new(
           name: "HighError",
           sql: "SELECT service, error_rate FROM service_health",
-          condition: Querious::Rules::AlertCondition.threshold("error_rate", Querious::Rules::ComparisonOp::GreaterThan, 0.10),
+          condition: Colonnade::Rules::AlertCondition.threshold("error_rate", Colonnade::Rules::ComparisonOp::GreaterThan, 0.10),
           for_duration: Time::Span.zero,
           tenant_id: "tenant-a",
           group_by_columns: ["service"],
         )
-        alert_b = Querious::Rules::AlertRule.new(
+        alert_b = Colonnade::Rules::AlertRule.new(
           name: "HighError",
           sql: "SELECT service, error_rate FROM service_health",
-          condition: Querious::Rules::AlertCondition.threshold("error_rate", Querious::Rules::ComparisonOp::GreaterThan, 0.10),
+          condition: Colonnade::Rules::AlertCondition.threshold("error_rate", Colonnade::Rules::ComparisonOp::GreaterThan, 0.10),
           for_duration: Time::Span.zero,
           tenant_id: "tenant-b",
           group_by_columns: ["service"],
         )
-        alert_def = Querious::Rules::AlertRule.new(
+        alert_def = Colonnade::Rules::AlertRule.new(
           name: "HighError",
           sql: "SELECT service, error_rate FROM service_health",
-          condition: Querious::Rules::AlertCondition.threshold("error_rate", Querious::Rules::ComparisonOp::GreaterThan, 0.10),
+          condition: Colonnade::Rules::AlertCondition.threshold("error_rate", Colonnade::Rules::ComparisonOp::GreaterThan, 0.10),
           for_duration: Time::Span.zero,
           group_by_columns: ["service"],
         )
@@ -305,9 +305,9 @@ describe Querious::Rules do
 
         # 3. Tenant A's Silence MUST NOT silence Tenant B's alerts!
         t0 = Time.utc(2026, 6, 1, 12, 0, 0)
-        sil_a = Querious::Rules::Silence.new(
+        sil_a = Colonnade::Rules::Silence.new(
           id: "sil-shared",
-          matchers: [Querious::Rules::LabelMatcher.new("service", "checkout")],
+          matchers: [Colonnade::Rules::LabelMatcher.new("service", "checkout")],
           starts_at: t0 - 1.minute,
           ends_at: t0 + 10.minutes,
           tenant_id: "tenant-a",
@@ -338,13 +338,13 @@ describe Querious::Rules do
         engine.active_alerts(tenant_id: "tenant-b").size.should eq(1)
 
         # 4. Recording rules with same name & target_table across tenants are fully isolated!
-        rec_a = Querious::Rules::RecordingRule.new(
+        rec_a = Colonnade::Rules::RecordingRule.new(
           name: "err_rollup",
           sql: "SELECT service, error_rate FROM service_health WHERE error_rate > 0.1",
           target_table: "my_rollup",
           tenant_id: "tenant-a",
         )
-        rec_b = Querious::Rules::RecordingRule.new(
+        rec_b = Colonnade::Rules::RecordingRule.new(
           name: "err_rollup",
           sql: "SELECT service, error_rate FROM service_health",
           target_table: "my_rollup",

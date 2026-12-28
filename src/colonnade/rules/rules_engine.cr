@@ -2,9 +2,9 @@ require "digest/sha256"
 require "http/client"
 require "json"
 require "sync"
-require "querious-engine"
+require "colonnade-engine"
 
-module Querious
+module Colonnade
   module Rules
     # State machine for continuous alerting rules:
     # `Inactive -> Pending (waiting for `for_duration`) -> Firing -> Resolved`.
@@ -56,9 +56,9 @@ module Querious
     # threshold; if `min_rows` is also set, the filtered row count must be >= `min_rows`.
     #
     # ```
-    # cond = Querious::Rules::AlertCondition.threshold(
+    # cond = Colonnade::Rules::AlertCondition.threshold(
     #   "error_rate",
-    #   Querious::Rules::ComparisonOp::GreaterThan,
+    #   Colonnade::Rules::ComparisonOp::GreaterThan,
     #   0.05,
     # )
     # ```
@@ -122,7 +122,7 @@ module Querious
     # materialized result batches into `target_table` on the session.
     #
     # ```
-    # rule = Querious::Rules::RecordingRule.new(
+    # rule = Colonnade::Rules::RecordingRule.new(
     #   name: "req_per_service",
     #   sql: "SELECT service, COUNT(*) AS cnt FROM events GROUP BY service",
     #   target_table: "service_counts",
@@ -439,7 +439,7 @@ module Querious
     # HTTP Webhook / Slack-compatible JSON alert sink.
     #
     # ```
-    # sink = Querious::Rules::WebhookAlertSink.new(
+    # sink = Colonnade::Rules::WebhookAlertSink.new(
     #   "https://hooks.slack.com/services/T000/B000/XXXX",
     #   format: :slack,
     #   timeout: 5.seconds,
@@ -469,7 +469,7 @@ module Querious
       end
 
       # POSTs `finding` (formatted as raw JSON or Slack attachment JSON) to `#url`.
-      # Raises `Querious::Error` on non-2xx responses.
+      # Raises `Colonnade::Error` on non-2xx responses.
       def send(finding : AlertFinding) : Nil
         payload = @format == :slack ? finding.to_slack_json : finding.to_json
         uri = URI.parse(@url)
@@ -480,7 +480,7 @@ module Querious
           path = uri.request_target
           response = client.post(path, headers: @headers, body: payload)
           unless response.success?
-            raise Querious::Error.new("Alert webhook #{@url} failed with HTTP #{response.status_code}")
+            raise Colonnade::Error.new("Alert webhook #{@url} failed with HTTP #{response.status_code}")
           end
         ensure
           client.close
@@ -669,7 +669,7 @@ module Querious
       end
     end
 
-    # Continuous Alerting & Recording Rules Engine executing against a `Querious::Session`.
+    # Continuous Alerting & Recording Rules Engine executing against a `Colonnade::Session`.
     #
     # Supports:
     # - `RecordingRule`: periodic SQL materialization into target tables
@@ -678,13 +678,13 @@ module Querious
     #   suppression, and dispatch to `AlertSink`s (HTTP Webhook, Slack, in-process `on_finding`)
     #
     # ```
-    # engine = Querious::Rules::RulesEngine.new(session)
+    # engine = Colonnade::Rules::RulesEngine.new(session)
     # engine.on_finding { |f| puts "[#{f.state}] #{f.rule_name}" }
     # engine.add_alert_rule(
-    #   Querious::Rules::AlertRule.new(
+    #   Colonnade::Rules::AlertRule.new(
     #     name: "error_spike",
     #     sql: "SELECT COUNT(*) AS errs FROM logs WHERE level = 'ERROR'",
-    #     condition: Querious::Rules::AlertCondition.threshold("errs", Querious::Rules::ComparisonOp::GreaterThan, 5.0),
+    #     condition: Colonnade::Rules::AlertCondition.threshold("errs", Colonnade::Rules::ComparisonOp::GreaterThan, 5.0),
     #   )
     # )
     # engine.evaluate_all
@@ -694,7 +694,7 @@ module Querious
       # Core observability signal table names that recording rules are forbidden from overwriting.
       PROTECTED_SIGNAL_TABLES = Set{"spans", "logs", "metrics", "datapoints", "series", "resources", "scopes"}
 
-      # `Querious::Session` used to execute recording and alerting SQL queries.
+      # `Colonnade::Session` used to execute recording and alerting SQL queries.
       getter session : Session
       # `Arrow::MemoryPool` used for materialized batches.
       getter pool : Arrow::MemoryPool

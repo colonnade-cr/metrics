@@ -1,25 +1,25 @@
-require "querious-engine"
-require "./querious/metrics/execution_metrics"
-require "./querious/metrics/system_catalog"
-require "./querious/security/tenant_context"
-require "./querious/security/jwks"
-require "./querious/security/auth_provider"
-require "./querious/security/quota"
-require "./querious/security/usage_meter"
-require "./querious/security/audit_log"
-require "./querious/security/control_plane"
-require "./querious/security/reloadable_tls"
-require "./querious/rules/rules_engine"
+require "colonnade-engine"
+require "./colonnade/metrics/execution_metrics"
+require "./colonnade/metrics/system_catalog"
+require "./colonnade/security/tenant_context"
+require "./colonnade/security/jwks"
+require "./colonnade/security/auth_provider"
+require "./colonnade/security/quota"
+require "./colonnade/security/usage_meter"
+require "./colonnade/security/audit_log"
+require "./colonnade/security/control_plane"
+require "./colonnade/security/reloadable_tls"
+require "./colonnade/rules/rules_engine"
 
-module Querious
+module Colonnade
   # Per-operator execution metrics, `EXPLAIN ANALYZE` instrumentation,
   # `QueryRegistry`, and virtual `system.tables` / `system.queries` /
-  # `system.metrics` introspection tables for Querious.
+  # `system.metrics` introspection tables for Colonnade.
   #
   # ```
-  # require "querious-metrics"
+  # require "colonnade-metrics"
   #
-  # session = Querious::Session.new
+  # session = Colonnade::Session.new
   # registry = session.register_system_schema
   #
   # batches, tree, record = registry.execute_with_metrics(
@@ -37,8 +37,8 @@ module Querious
   # control-plane storage, and zero-downtime TLS certificate hot-reload.
   #
   # ```
-  # auth = Querious::Security::AuthProvider.new
-  # auth.add_api_key("secret-key", tenant_id: "acme", roles: [Querious::Security::Role::Query])
+  # auth = Colonnade::Security::AuthProvider.new
+  # auth.add_api_key("secret-key", tenant_id: "acme", roles: [Colonnade::Security::Role::Query])
   # ctx = auth.authenticate_api_key("secret-key")
   # ```
   module Security
@@ -48,12 +48,12 @@ module Querious
   # `Pending -> Firing -> Resolved` hysteresis, silences, and webhook/callback sinks.
   #
   # ```
-  # engine = Querious::Rules::RulesEngine.new(session)
+  # engine = Colonnade::Rules::RulesEngine.new(session)
   # engine.add_alert_rule(
-  #   Querious::Rules::AlertRule.new(
+  #   Colonnade::Rules::AlertRule.new(
   #     name: "high_errors",
   #     sql: "SELECT COUNT(*) AS errs FROM logs WHERE level = 'ERROR'",
-  #     condition: Querious::Rules::AlertCondition.threshold("errs", Querious::Rules::ComparisonOp::GreaterThan, 10.0),
+  #     condition: Colonnade::Rules::AlertCondition.threshold("errs", Colonnade::Rules::ComparisonOp::GreaterThan, 10.0),
   #   )
   # )
   # engine.evaluate_all
@@ -75,7 +75,7 @@ module Querious
     # materialized `RecordBatch`es alongside the formatted `EXPLAIN ANALYZE` tree.
     #
     # ```
-    # session = Querious::Session.new
+    # session = Colonnade::Session.new
     # batches, tree = session.explain_analyze("SELECT 1 + 1 AS sum")
     # puts tree
     # batches.each(&.release)

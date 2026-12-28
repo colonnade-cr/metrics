@@ -2,25 +2,25 @@ require "./spec_helper"
 
 # Helper plan that does not override `with_new_children` to verify graceful
 # fallback in `InstrumentedExec.wrap`.
-private class NonRewritableExec < Querious::ExecutionPlan
-  getter child : Querious::ExecutionPlan
+private class NonRewritableExec < Colonnade::ExecutionPlan
+  getter child : Colonnade::ExecutionPlan
 
-  def initialize(@child : Querious::ExecutionPlan)
+  def initialize(@child : Colonnade::ExecutionPlan)
   end
 
   def schema : Arrow::Schema
     @child.schema
   end
 
-  def boundedness : Querious::Boundedness
+  def boundedness : Colonnade::Boundedness
     @child.boundedness
   end
 
-  def children : Array(Querious::ExecutionPlan)
-    [@child] of Querious::ExecutionPlan
+  def children : Array(Colonnade::ExecutionPlan)
+    [@child] of Colonnade::ExecutionPlan
   end
 
-  def execute(partition : Int32, context : Querious::TaskContext) : Querious::RecordBatchStream
+  def execute(partition : Int32, context : Colonnade::TaskContext) : Colonnade::RecordBatchStream
     @child.execute(partition, context)
   end
 
@@ -69,7 +69,7 @@ private def read_i32s(batches : Array(Arrow::RecordBatch), col_name : String) : 
   result
 end
 
-describe "Querious Query Execution Metrics & Virtual System Catalog" do
+describe "Colonnade Query Execution Metrics & Virtual System Catalog" do
   sales_schema = Arrow::Schema.new([
     Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
     Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
@@ -77,7 +77,7 @@ describe "Querious Query Execution Metrics & Virtual System Catalog" do
   ])
 
   it "formats MetricsSnapshot cleanly and tracks OperatorMetrics atomically" do
-    m = Querious::Metrics::OperatorMetrics.new
+    m = Colonnade::Metrics::OperatorMetrics.new
     m.record_batch(250_i64)
     m.record_batch(250_i64)
     m.record_batch(250_i64)
@@ -107,8 +107,8 @@ describe "Querious Query Execution Metrics & Virtual System Catalog" do
 
   it "instruments multi-operator SQL queries (Filter + Projection + Aggregate + Sort) with EXPLAIN ANALYZE and zero leaks" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      registry = Querious::Metrics::QueryRegistry.new
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      registry = Colonnade::Metrics::QueryRegistry.new
 
       b1 = Arrow::RecordBatch.new(sales_schema, [
         Arrow::Utf8ViewArray.from_values(["east", "west", "east"], pool: pool),
@@ -165,7 +165,7 @@ describe "Querious Query Execution Metrics & Virtual System Catalog" do
         snaps = registry.snapshots_for(rec.query_id)
         snaps.size.should be >= 4
 
-        by_op = {} of String => Querious::Metrics::MetricsSnapshot
+        by_op = {} of String => Colonnade::Metrics::MetricsSnapshot
         snaps.each { |s| by_op[s.operator_name] = s }
 
         by_op["MemorySourceExec"].output_rows.should eq(6_i64)
@@ -186,8 +186,8 @@ describe "Querious Query Execution Metrics & Virtual System Catalog" do
 
   it "exposes live virtual system.tables, system.queries, and system.metrics queryable via SQL with zero leaks" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      registry = Querious::Metrics.register_system_schema(session)
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      registry = Colonnade::Metrics.register_system_schema(session)
 
       # Query empty system.queries and system.metrics first (must leak 0 bytes)
       empty_q = session.collect(session.sql("SELECT query_id, sql FROM system.queries"))
@@ -239,7 +239,7 @@ describe "Querious Query Execution Metrics & Virtual System Catalog" do
         begin
           filtered_tables.size.should eq(1)
           fb = filtered_tables[0]
-          fb["catalog_name"].as(Arrow::Utf8ViewArray).to_a.should eq(["querious"])
+          fb["catalog_name"].as(Arrow::Utf8ViewArray).to_a.should eq(["colonnade"])
           fb["schema_name"].as(Arrow::Utf8ViewArray).to_a.should eq(["analytics"])
           fb["table_name"].as(Arrow::Utf8ViewArray).to_a.should eq(["sales"])
           fb["boundedness"].as(Arrow::Utf8ViewArray).to_a.should eq(["Bounded"])
@@ -303,7 +303,7 @@ describe "Querious Query Execution Metrics & Virtual System Catalog" do
         end
 
         # Verify SystemCatalogProvider exposes the system schema directly
-        sys_cat = Querious::Metrics::SystemCatalogProvider.new(session, registry)
+        sys_cat = Colonnade::Metrics::SystemCatalogProvider.new(session, registry)
         sys_cat.schema_names.should eq(["system"])
         sys_schema = sys_cat.schema?("system").not_nil!
         sys_schema.table_names.sort.should eq(["metrics", "queries", "tables"])
@@ -317,13 +317,13 @@ describe "Querious Query Execution Metrics & Virtual System Catalog" do
 
   it "handles non-rewritable ExecutionPlans gracefully and enforces QueryRegistry ring buffer bounds" do
     with_checked_pool do |pool|
-      empty = Querious::Physical::EmptyExec.new(sales_schema)
+      empty = Colonnade::Physical::EmptyExec.new(sales_schema)
       non_rewritable = NonRewritableExec.new(empty)
 
-      wrapped = Querious::Metrics::InstrumentedExec.wrap(non_rewritable)
+      wrapped = Colonnade::Metrics::InstrumentedExec.wrap(non_rewritable)
       wrapped.operator_name.should eq("NonRewritableExec")
 
-      ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       batches = wrapped.execute(0, ctx).collect_batches
       batches.should be_empty
 
@@ -333,9 +333,9 @@ describe "Querious Query Execution Metrics & Virtual System Catalog" do
       wrapped.metrics.watermarks_seen.should eq(1_i64)
 
       # Ring-buffer capacity eviction
-      ring = Querious::Metrics::QueryRegistry.new(max_entries: 2)
+      ring = Colonnade::Metrics::QueryRegistry.new(max_entries: 2)
       3.times do |i|
-        ring.record(Querious::Metrics::QueryRecord.new(
+        ring.record(Colonnade::Metrics::QueryRecord.new(
           query_id: "q-#{i + 1}",
           sql: "SELECT #{i + 1}",
           state: "completed",

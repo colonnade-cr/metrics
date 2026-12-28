@@ -1,14 +1,14 @@
 # Standalone official Prometheus `promtool` interoperability validation suite
-# for `querious-metrics`.
+# for `colonnade-metrics`.
 #
-# Run from `shards/querious-metrics`:
+# Run from `shards/colonnade-metrics`:
 #   crystal run -Dexecution_context interop/validate.cr
 #
 # Optional environment overrides:
 #   CONTAINER_CLI     - force `docker` or `container` (auto-detected by default)
 #   PROMETHEUS_IMAGE  - container image (default: prom/prometheus:latest)
 
-require "../src/querious-metrics"
+require "../src/colonnade-metrics"
 
 PROMETHEUS_IMAGE = ENV["PROMETHEUS_IMAGE"]? || "prom/prometheus:latest"
 
@@ -100,39 +100,39 @@ end
 # Formats `QueryRegistry` operator snapshots and query duration observations
 # into standard Prometheus text exposition format (0.0.4) including counters,
 # gauges, and a latency histogram.
-def export_execution_metrics_prometheus(registry : Querious::Metrics::QueryRegistry) : String
+def export_execution_metrics_prometheus(registry : Colonnade::Metrics::QueryRegistry) : String
   snaps = registry.all_snapshots
   queries = registry.queries
   buckets = [0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0]
 
   String.build do |io|
-    io << "# HELP querious_operator_output_rows_total Total rows emitted by a physical query operator.\n"
-    io << "# TYPE querious_operator_output_rows_total counter\n"
+    io << "# HELP colonnade_operator_output_rows_total Total rows emitted by a physical query operator.\n"
+    io << "# TYPE colonnade_operator_output_rows_total counter\n"
     snaps.each do |qid, snap|
-      io << %(querious_operator_output_rows_total{query_id="#{prom_escape_label(qid)}",operator="#{prom_escape_label(snap.operator_name)}",partition="#{snap.partition}"} ) << snap.output_rows << '\n'
+      io << %(colonnade_operator_output_rows_total{query_id="#{prom_escape_label(qid)}",operator="#{prom_escape_label(snap.operator_name)}",partition="#{snap.partition}"} ) << snap.output_rows << '\n'
     end
 
-    io << "# HELP querious_operator_output_batches_total Total record batches emitted by a physical query operator.\n"
-    io << "# TYPE querious_operator_output_batches_total counter\n"
+    io << "# HELP colonnade_operator_output_batches_total Total record batches emitted by a physical query operator.\n"
+    io << "# TYPE colonnade_operator_output_batches_total counter\n"
     snaps.each do |qid, snap|
-      io << %(querious_operator_output_batches_total{query_id="#{prom_escape_label(qid)}",operator="#{prom_escape_label(snap.operator_name)}",partition="#{snap.partition}"} ) << snap.output_batches << '\n'
+      io << %(colonnade_operator_output_batches_total{query_id="#{prom_escape_label(qid)}",operator="#{prom_escape_label(snap.operator_name)}",partition="#{snap.partition}"} ) << snap.output_batches << '\n'
     end
 
-    io << "# HELP querious_operator_compute_seconds_total Cumulative compute seconds spent in a physical query operator.\n"
-    io << "# TYPE querious_operator_compute_seconds_total counter\n"
+    io << "# HELP colonnade_operator_compute_seconds_total Cumulative compute seconds spent in a physical query operator.\n"
+    io << "# TYPE colonnade_operator_compute_seconds_total counter\n"
     snaps.each do |qid, snap|
       secs = snap.elapsed_compute_ns.to_f64 / 1_000_000_000.0
-      io << %(querious_operator_compute_seconds_total{query_id="#{prom_escape_label(qid)}",operator="#{prom_escape_label(snap.operator_name)}",partition="#{snap.partition}"} ) << sprintf("%.9f", secs) << '\n'
+      io << %(colonnade_operator_compute_seconds_total{query_id="#{prom_escape_label(qid)}",operator="#{prom_escape_label(snap.operator_name)}",partition="#{snap.partition}"} ) << sprintf("%.9f", secs) << '\n'
     end
 
-    io << "# HELP querious_operator_peak_memory_bytes Peak off-GC memory bytes observed for a physical query operator.\n"
-    io << "# TYPE querious_operator_peak_memory_bytes gauge\n"
+    io << "# HELP colonnade_operator_peak_memory_bytes Peak off-GC memory bytes observed for a physical query operator.\n"
+    io << "# TYPE colonnade_operator_peak_memory_bytes gauge\n"
     snaps.each do |qid, snap|
-      io << %(querious_operator_peak_memory_bytes{query_id="#{prom_escape_label(qid)}",operator="#{prom_escape_label(snap.operator_name)}",partition="#{snap.partition}"} ) << snap.peak_memory_bytes << '\n'
+      io << %(colonnade_operator_peak_memory_bytes{query_id="#{prom_escape_label(qid)}",operator="#{prom_escape_label(snap.operator_name)}",partition="#{snap.partition}"} ) << snap.peak_memory_bytes << '\n'
     end
 
-    io << "# HELP querious_query_duration_seconds Query end-to-end execution duration in seconds.\n"
-    io << "# TYPE querious_query_duration_seconds histogram\n"
+    io << "# HELP colonnade_query_duration_seconds Query end-to-end execution duration in seconds.\n"
+    io << "# TYPE colonnade_query_duration_seconds histogram\n"
     counts = Array(Int64).new(buckets.size, 0_i64)
     total_count = 0_i64
     total_sum = 0.0
@@ -145,11 +145,11 @@ def export_execution_metrics_prometheus(registry : Querious::Metrics::QueryRegis
       end
     end
     buckets.each_with_index do |bound, idx|
-      io << %(querious_query_duration_seconds_bucket{state="completed",le="#{bound}"} ) << counts[idx] << '\n'
+      io << %(colonnade_query_duration_seconds_bucket{state="completed",le="#{bound}"} ) << counts[idx] << '\n'
     end
-    io << %(querious_query_duration_seconds_bucket{state="completed",le="+Inf"} ) << total_count << '\n'
-    io << %(querious_query_duration_seconds_sum{state="completed"} ) << sprintf("%.9f", total_sum) << '\n'
-    io << %(querious_query_duration_seconds_count{state="completed"} ) << total_count << '\n'
+    io << %(colonnade_query_duration_seconds_bucket{state="completed",le="+Inf"} ) << total_count << '\n'
+    io << %(colonnade_query_duration_seconds_sum{state="completed"} ) << sprintf("%.9f", total_sum) << '\n'
+    io << %(colonnade_query_duration_seconds_count{state="completed"} ) << total_count << '\n'
   end
 end
 
@@ -159,33 +159,33 @@ def format_prom_duration(span : Time::Span) : String
 end
 
 cli = detect_container_cli
-container_prefix = "querious-promtool-interop-#{Process.pid}-#{Random.rand(100_000)}"
+container_prefix = "colonnade-promtool-interop-#{Process.pid}-#{Random.rand(100_000)}"
 inv_counter = 0
 next_cname = -> do
   inv_counter += 1
   "#{container_prefix}-#{inv_counter}"
 end
 
-puts "=== querious-metrics Official Prometheus promtool Interop Validation ==="
+puts "=== colonnade-metrics Official Prometheus promtool Interop Validation ==="
 puts "Container CLI : #{cli}"
 puts "Image         : #{PROMETHEUS_IMAGE}"
 STDOUT.flush
 
 runner = ValidationRunner.new
 pool = Arrow::MemoryPool.new
-session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-sales_tbl : Querious::MemoryTable? = nil
-rules_engine : Querious::Rules::RulesEngine? = nil
+session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+sales_tbl : Colonnade::MemoryTable? = nil
+rules_engine : Colonnade::Rules::RulesEngine? = nil
 
 begin
   # 1. UsageMeter#to_prometheus (empty + multi-tenant counters, gauges, special-char escaping)
   runner.section("1. UsageMeter#to_prometheus (counters, gauges, label escaping) via promtool check metrics") do
-    empty_meter = Querious::Security::UsageMeter.new
+    empty_meter = Colonnade::Security::UsageMeter.new
     empty_prom = empty_meter.to_prometheus
     code, out_s, err_s = run_promtool(cli, next_cname.call, ["check", "metrics"], empty_prom)
     runner.assert_eq(code, 0, "empty UsageMeter#to_prometheus failed promtool (stdout=#{out_s}, stderr=#{err_s})")
 
-    meter = Querious::Security::UsageMeter.new
+    meter = Colonnade::Security::UsageMeter.new
     tenants = [
       {"acme-prod", 1_048_576_i64, 1_250_i64, 4_800_i64, 9_600_i64, 120_i64, 52_428_800_i64, 65_536_i64, 12_i64},
       {"beta_team", 262_144_i64, 300_i64, 950_i64, 1_400_i64, 0_i64, 8_388_608_i64, 16_384_i64, 4_i64},
@@ -200,9 +200,9 @@ begin
     end
 
     prom_text = meter.to_prometheus
-    runner.assert(prom_text.includes?("# HELP querious_tenant_ingested_bytes_total "), "HELP line present")
-    runner.assert(prom_text.includes?("# TYPE querious_tenant_ingested_bytes_total counter"), "TYPE counter present")
-    runner.assert(prom_text.includes?("# TYPE querious_tenant_stored_cold_bytes gauge"), "TYPE gauge present")
+    runner.assert(prom_text.includes?("# HELP colonnade_tenant_ingested_bytes_total "), "HELP line present")
+    runner.assert(prom_text.includes?("# TYPE colonnade_tenant_ingested_bytes_total counter"), "TYPE counter present")
+    runner.assert(prom_text.includes?("# TYPE colonnade_tenant_stored_cold_bytes gauge"), "TYPE gauge present")
     runner.assert(
       prom_text.includes?(%(tenant="org \\"quoted\\" \\\\ slash\\nline2")),
       "label special characters escaped per Prometheus 0.0.4 spec",
@@ -210,13 +210,13 @@ begin
 
     code2, out2, err2 = run_promtool(cli, next_cname.call, ["check", "metrics", "--extended"], prom_text)
     runner.assert_eq(code2, 0, "UsageMeter#to_prometheus failed promtool (stdout=#{out2}, stderr=#{err2})")
-    runner.assert(out2.includes?("querious_tenant_ingested_bytes_total"), "extended output lists counter metric")
-    runner.assert(out2.includes?("querious_tenant_stored_cold_bytes"), "extended output lists gauge metric")
+    runner.assert(out2.includes?("colonnade_tenant_ingested_bytes_total"), "extended output lists counter metric")
+    runner.assert(out2.includes?("colonnade_tenant_stored_cold_bytes"), "extended output lists gauge metric")
     runner.assert(out2.includes?("Total") && out2.includes?("32"), "extended cardinality total == 32 (8 families x 4 tenants): #{out2}")
   end
 
-  # 2. Real Querious::Session instrumented execution metrics + histogram -> promtool check metrics
-  runner.section("2. Real Querious::Session execution metrics + histogram via promtool check metrics") do
+  # 2. Real Colonnade::Session instrumented execution metrics + histogram -> promtool check metrics
+  runner.section("2. Real Colonnade::Session execution metrics + histogram via promtool check metrics") do
     registry = session.register_system_schema
 
     sales_schema = Arrow::Schema.new([
@@ -238,7 +238,7 @@ begin
 
     sales_tbl = session.register_batches("sales", sales_schema, [b1, b2])
 
-    usage_meter = Querious::Security::UsageMeter.new
+    usage_meter = Colonnade::Security::UsageMeter.new
 
     q1_sql = <<-SQL
       SELECT region, SUM(amount * qty) AS revenue, COUNT(*) AS orders
@@ -281,36 +281,36 @@ begin
     combined_prom = usage_meter.to_prometheus + export_execution_metrics_prometheus(registry)
     code, out_s, err_s = run_promtool(cli, next_cname.call, ["check", "metrics", "--extended"], combined_prom)
     runner.assert_eq(code, 0, "Combined UsageMeter + ExecutionMetrics + Histogram failed promtool (stdout=#{out_s}, stderr=#{err_s})")
-    runner.assert(out_s.includes?("querious_operator_output_rows_total"), "operator rows counter checked")
-    runner.assert(out_s.includes?("querious_operator_peak_memory_bytes"), "operator memory gauge checked")
-    runner.assert(out_s.includes?("querious_query_duration_seconds"), "query duration histogram checked")
+    runner.assert(out_s.includes?("colonnade_operator_output_rows_total"), "operator rows counter checked")
+    runner.assert(out_s.includes?("colonnade_operator_peak_memory_bytes"), "operator memory gauge checked")
+    runner.assert(out_s.includes?("colonnade_query_duration_seconds"), "query duration histogram checked")
   end
 
   # 3. Negative checks: prove promtool catches syntax errors, lint errors, and broken histograms
   runner.section("3. Negative validation: promtool rejects malformed syntax, lint violations & bad histograms") do
     # 3a. Syntax error (unclosed label quote + non-numeric value)
-    bad_syntax = "# HELP querious_broken_total Broken metric line.\n" \
-                 "# TYPE querious_broken_total counter\n" \
-                 "querious_broken_total{tenant=\"unclosed} not_a_number\n"
+    bad_syntax = "# HELP colonnade_broken_total Broken metric line.\n" \
+                 "# TYPE colonnade_broken_total counter\n" \
+                 "colonnade_broken_total{tenant=\"unclosed} not_a_number\n"
     code_syn, _, err_syn = run_promtool(cli, next_cname.call, ["check", "metrics"], bad_syntax)
     runner.assert(code_syn != 0, "promtool must reject malformed metric syntax (got exit=#{code_syn})")
     runner.assert(!err_syn.strip.empty?, "promtool reported syntax error on stderr")
 
     # 3b. Lint violation (counter missing `_total` suffix -> exit code 3)
-    bad_lint = "# HELP querious_missing_suffix Counter without _total suffix.\n" \
-               "# TYPE querious_missing_suffix counter\n" \
-               "querious_missing_suffix{tenant=\"acme\"} 42\n"
+    bad_lint = "# HELP colonnade_missing_suffix Counter without _total suffix.\n" \
+               "# TYPE colonnade_missing_suffix counter\n" \
+               "colonnade_missing_suffix{tenant=\"acme\"} 42\n"
     code_lint, _, err_lint = run_promtool(cli, next_cname.call, ["check", "metrics"], bad_lint)
     runner.assert_eq(code_lint, 3, "promtool must exit 3 on lint violation (got exit=#{code_lint}, stderr=#{err_lint})")
     runner.assert(err_lint.includes?("_total"), "promtool lint stderr mentions _total: #{err_lint}")
 
     # 3c. Broken histogram (invalid non-numeric `le` bucket bound)
-    bad_hist = "# HELP querious_bad_latency_seconds Invalid histogram bucket bound.\n" \
-               "# TYPE querious_bad_latency_seconds histogram\n" \
-               "querious_bad_latency_seconds_bucket{le=\"not_a_number\"} 2\n" \
-               "querious_bad_latency_seconds_bucket{le=\"+Inf\"} 2\n" \
-               "querious_bad_latency_seconds_sum 0.05\n" \
-               "querious_bad_latency_seconds_count 2\n"
+    bad_hist = "# HELP colonnade_bad_latency_seconds Invalid histogram bucket bound.\n" \
+               "# TYPE colonnade_bad_latency_seconds histogram\n" \
+               "colonnade_bad_latency_seconds_bucket{le=\"not_a_number\"} 2\n" \
+               "colonnade_bad_latency_seconds_bucket{le=\"+Inf\"} 2\n" \
+               "colonnade_bad_latency_seconds_sum 0.05\n" \
+               "colonnade_bad_latency_seconds_count 2\n"
     code_hist, _, err_hist = run_promtool(cli, next_cname.call, ["check", "metrics"], bad_hist)
     runner.assert(code_hist != 0, "promtool must reject histogram with non-numeric le label (got exit=#{code_hist}, stderr=#{err_hist})")
     runner.assert(err_hist.includes?("le"), "promtool histogram stderr mentions le label: #{err_hist}")
@@ -318,13 +318,13 @@ begin
 
   # 4. RulesEngine evaluation + Prometheus `promtool check rules` validation
   runner.section("4. RulesEngine (RecordingRule + AlertRule + Silence) & promtool check rules") do
-    notifications = [] of Querious::Rules::AlertFinding
-    engine = Querious::Rules::RulesEngine.new(session)
+    notifications = [] of Colonnade::Rules::AlertFinding
+    engine = Colonnade::Rules::RulesEngine.new(session)
     rules_engine = engine
     engine.on_finding { |f| notifications << f }
 
-    rec_rule = Querious::Rules::RecordingRule.new(
-      name: "querious:region_revenue:sum",
+    rec_rule = Colonnade::Rules::RecordingRule.new(
+      name: "colonnade:region_revenue:sum",
       sql: "SELECT region, SUM(amount * qty) AS total_revenue FROM sales GROUP BY region",
       target_table: "region_revenue_mat",
       interval: 30.seconds,
@@ -333,10 +333,10 @@ begin
     appended = engine.evaluate_recording_rule(rec_rule, Time.utc)
     runner.assert_eq(appended, 4_i64, "RecordingRule materialized 4 regional rows")
 
-    alert_rule = Querious::Rules::AlertRule.new(
-      name: "QueriousHighRegionalRevenue",
+    alert_rule = Colonnade::Rules::AlertRule.new(
+      name: "ColonnadeHighRegionalRevenue",
       sql: "SELECT region, total_revenue FROM region_revenue_mat",
-      condition: Querious::Rules::AlertCondition.threshold("total_revenue", Querious::Rules::ComparisonOp::GreaterThan, 250.0),
+      condition: Colonnade::Rules::AlertCondition.threshold("total_revenue", Colonnade::Rules::ComparisonOp::GreaterThan, 250.0),
       interval: 30.seconds,
       for_duration: 30.seconds,
       severity: "warning",
@@ -349,18 +349,18 @@ begin
     t0 = Time.utc(2026, 12, 20, 0, 0, 0)
     pending_findings = engine.evaluate_alert_rule(alert_rule, t0)
     runner.assert_eq(pending_findings.size, 1, "1 region (east=320) exceeds 250.0")
-    runner.assert_eq(pending_findings[0].state, Querious::Rules::AlertState::Pending, "transitions to Pending before for_duration")
+    runner.assert_eq(pending_findings[0].state, Colonnade::Rules::AlertState::Pending, "transitions to Pending before for_duration")
     runner.assert_eq(notifications.size, 0, "Pending alert must not notify yet")
 
     firing_findings = engine.evaluate_alert_rule(alert_rule, t0 + 35.seconds)
     runner.assert_eq(firing_findings.size, 1, "east still exceeds threshold")
-    runner.assert_eq(firing_findings[0].state, Querious::Rules::AlertState::Firing, "transitions to Firing after for_duration")
+    runner.assert_eq(firing_findings[0].state, Colonnade::Rules::AlertState::Firing, "transitions to Firing after for_duration")
     runner.assert_eq(notifications.size, 1, "Firing transition dispatched once")
 
     # Verify active Silence suppresses notifications
-    silence = Querious::Rules::Silence.new(
+    silence = Colonnade::Rules::Silence.new(
       id: "sil-east",
-      matchers: [Querious::Rules::LabelMatcher.new("region", "east")],
+      matchers: [Colonnade::Rules::LabelMatcher.new("region", "east")],
       starts_at: t0,
       ends_at: t0 + 2.hours,
       comment: "maintenance",
@@ -373,13 +373,13 @@ begin
     # Render Prometheus rule file from RulesEngine metadata & validate with official `promtool check rules`
     valid_rules_yaml = String.build do |io|
       io << "groups:\n"
-      io << "  - name: querious_engine_rules\n"
+      io << "  - name: colonnade_engine_rules\n"
       io << "    interval: #{format_prom_duration(rec_rule.interval)}\n"
       io << "    rules:\n"
       io << "      - record: #{rec_rule.name}\n"
-      io << "        expr: sum by (tenant) (rate(querious_tenant_queries_total[5m]))\n"
+      io << "        expr: sum by (tenant) (rate(colonnade_tenant_queries_total[5m]))\n"
       io << "      - alert: #{alert_rule.name}\n"
-      io << "        expr: querious_tenant_stored_cold_bytes > 250\n"
+      io << "        expr: colonnade_tenant_stored_cold_bytes > 250\n"
       io << "        for: #{format_prom_duration(alert_rule.for_duration)}\n"
       io << "        labels:\n"
       io << "          severity: #{alert_rule.severity}\n"
@@ -402,7 +402,7 @@ begin
         - name: broken_rules
           rules:
             - alert: BrokenPromQL
-              expr: sum(rate(querious_tenant_queries_total[5m)
+              expr: sum(rate(colonnade_tenant_queries_total[5m)
     YAML
     code_bad, out_bad, err_bad = run_promtool(cli, next_cname.call, ["check", "rules", "/dev/stdin"], bad_rules_yaml)
     runner.assert(code_bad != 0, "promtool check rules must reject broken PromQL (stdout=#{out_bad}, stderr=#{err_bad})")
