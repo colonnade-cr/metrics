@@ -2,9 +2,9 @@ require "digest/sha256"
 require "http/client"
 require "json"
 require "sync"
-require "colonnade-engine"
+require "queryflow-engine"
 
-module Colonnade
+module QueryFlow
   module Rules
     # State machine for continuous alerting rules:
     # `Inactive -> Pending (waiting for `for_duration`) -> Firing -> Resolved`.
@@ -56,9 +56,9 @@ module Colonnade
     # threshold; if `min_rows` is also set, the filtered row count must be >= `min_rows`.
     #
     # ```
-    # cond = Colonnade::Rules::AlertCondition.threshold(
+    # cond = QueryFlow::Rules::AlertCondition.threshold(
     #   "error_rate",
-    #   Colonnade::Rules::ComparisonOp::GreaterThan,
+    #   QueryFlow::Rules::ComparisonOp::GreaterThan,
     #   0.05,
     # )
     # ```
@@ -122,7 +122,7 @@ module Colonnade
     # materialized result batches into `target_table` on the session.
     #
     # ```
-    # rule = Colonnade::Rules::RecordingRule.new(
+    # rule = QueryFlow::Rules::RecordingRule.new(
     #   name: "req_per_service",
     #   sql: "SELECT service, COUNT(*) AS cnt FROM events GROUP BY service",
     #   target_table: "service_counts",
@@ -439,7 +439,7 @@ module Colonnade
     # HTTP Webhook / Slack-compatible JSON alert sink.
     #
     # ```
-    # sink = Colonnade::Rules::WebhookAlertSink.new(
+    # sink = QueryFlow::Rules::WebhookAlertSink.new(
     #   "https://hooks.slack.com/services/T000/B000/XXXX",
     #   format: :slack,
     #   timeout: 5.seconds,
@@ -469,7 +469,7 @@ module Colonnade
       end
 
       # POSTs `finding` (formatted as raw JSON or Slack attachment JSON) to `#url`.
-      # Raises `Colonnade::Error` on non-2xx responses.
+      # Raises `QueryFlow::Error` on non-2xx responses.
       def send(finding : AlertFinding) : Nil
         payload = @format == :slack ? finding.to_slack_json : finding.to_json
         uri = URI.parse(@url)
@@ -480,7 +480,7 @@ module Colonnade
           path = uri.request_target
           response = client.post(path, headers: @headers, body: payload)
           unless response.success?
-            raise Colonnade::Error.new("Alert webhook #{@url} failed with HTTP #{response.status_code}")
+            raise QueryFlow::Error.new("Alert webhook #{@url} failed with HTTP #{response.status_code}")
           end
         ensure
           client.close
@@ -669,7 +669,7 @@ module Colonnade
       end
     end
 
-    # Continuous Alerting & Recording Rules Engine executing against a `Colonnade::Session`.
+    # Continuous Alerting & Recording Rules Engine executing against a `QueryFlow::Session`.
     #
     # Supports:
     # - `RecordingRule`: periodic SQL materialization into target tables
@@ -678,13 +678,13 @@ module Colonnade
     #   suppression, and dispatch to `AlertSink`s (HTTP Webhook, Slack, in-process `on_finding`)
     #
     # ```
-    # engine = Colonnade::Rules::RulesEngine.new(session)
+    # engine = QueryFlow::Rules::RulesEngine.new(session)
     # engine.on_finding { |f| puts "[#{f.state}] #{f.rule_name}" }
     # engine.add_alert_rule(
-    #   Colonnade::Rules::AlertRule.new(
+    #   QueryFlow::Rules::AlertRule.new(
     #     name: "error_spike",
     #     sql: "SELECT COUNT(*) AS errs FROM logs WHERE level = 'ERROR'",
-    #     condition: Colonnade::Rules::AlertCondition.threshold("errs", Colonnade::Rules::ComparisonOp::GreaterThan, 5.0),
+    #     condition: QueryFlow::Rules::AlertCondition.threshold("errs", QueryFlow::Rules::ComparisonOp::GreaterThan, 5.0),
     #   )
     # )
     # engine.evaluate_all
@@ -694,7 +694,7 @@ module Colonnade
       # Core observability signal table names that recording rules are forbidden from overwriting.
       PROTECTED_SIGNAL_TABLES = Set{"spans", "logs", "metrics", "datapoints", "series", "resources", "scopes"}
 
-      # `Colonnade::Session` used to execute recording and alerting SQL queries.
+      # `QueryFlow::Session` used to execute recording and alerting SQL queries.
       getter session : Session
       # `Arrow::MemoryPool` used for materialized batches.
       getter pool : Arrow::MemoryPool

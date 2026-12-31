@@ -1,14 +1,14 @@
 require "json"
 require "set"
 require "sync"
-require "colonnade-engine"
+require "queryflow-engine"
 
-module Colonnade
+module QueryFlow
   module Security
     # Structured quota violation error carrying `retry_after_seconds` so HTTP
     # servers can emit `429 Too Many Requests` + `Retry-After` and gRPC/Flight
     # servers can return `RESOURCE_EXHAUSTED` (status code 8).
-    class QuotaExceededError < Colonnade::Error
+    class QuotaExceededError < QueryFlow::Error
       # gRPC status code for `RESOURCE_EXHAUSTED` (`8`).
       GRPC_RESOURCE_EXHAUSTED = 8
       # HTTP status code for `429 Too Many Requests`.
@@ -51,7 +51,7 @@ module Colonnade
     # Per-tenant resource quota limits. Zero (`0`) means unlimited for that dimension.
     #
     # ```
-    # quota = Colonnade::Security::QuotaConfig.new(
+    # quota = QueryFlow::Security::QuotaConfig.new(
     #   ingest_bytes_per_sec: 10_000_000_i64,
     #   max_concurrent_queries: 8,
     #   max_query_memory_bytes: 512_i64 * 1024 * 1024,
@@ -106,7 +106,7 @@ module Colonnade
     # Token-bucket rate limiter with monotonic refill and Retry-After estimation.
     #
     # ```
-    # bucket = Colonnade::Security::TokenBucket.new(rate_per_sec: 1_000_i64, capacity: 2_000_i64)
+    # bucket = QueryFlow::Security::TokenBucket.new(rate_per_sec: 1_000_i64, capacity: 2_000_i64)
     # ok, retry_after = bucket.try_consume(500_i64)
     # ```
     class TokenBucket
@@ -185,8 +185,8 @@ module Colonnade
     # - Per-query memory and scan-byte budgets
     #
     # ```
-    # enforcer = Colonnade::Security::QuotaEnforcer.new(
-    #   Colonnade::Security::QuotaConfig.new(max_concurrent_queries: 4)
+    # enforcer = QueryFlow::Security::QuotaEnforcer.new(
+    #   QueryFlow::Security::QuotaConfig.new(max_concurrent_queries: 4)
     # )
     # enforcer.with_query_slot("acme") do
     #   enforcer.enforce_query_budgets!("acme", memory_bytes: 1024_i64)
@@ -311,8 +311,8 @@ module Colonnade
       # Raises `QuotaExceededError` (with `retry_after_seconds`) if throttled.
       #
       # ```
-      # enforcer = Colonnade::Security::QuotaEnforcer.new(
-      #   Colonnade::Security::QuotaConfig.new(ingest_bytes_per_sec: 1_000_000_i64)
+      # enforcer = QueryFlow::Security::QuotaEnforcer.new(
+      #   QueryFlow::Security::QuotaConfig.new(ingest_bytes_per_sec: 1_000_000_i64)
       # )
       # enforcer.check_ingest!("acme", bytes: 4096_i64, events: 10_i64)
       # ```

@@ -82,16 +82,16 @@ private module TestKeyHelper
 end
 
 describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured Logger" do
-  describe Colonnade::Security::Asn1Der do
+  describe QueryFlow::Security::Asn1Der do
     it "encodes unsigned integers with positive padding and round-trips P1363 <-> DER ECDSA signatures" do
       # High bit set gets leading 0x00
       msb_set = Bytes[0x80, 0x01]
-      der_int = Colonnade::Security::Asn1Der.encode_unsigned_integer(msb_set)
+      der_int = QueryFlow::Security::Asn1Der.encode_unsigned_integer(msb_set)
       der_int.should eq(Bytes[0x02, 0x03, 0x00, 0x80, 0x01])
 
       # Redundant leading zeros are stripped
       extra_zeros = Bytes[0x00, 0x00, 0x7f, 0x02]
-      Colonnade::Security::Asn1Der.encode_unsigned_integer(extra_zeros).should eq(Bytes[0x02, 0x02, 0x7f, 0x02])
+      QueryFlow::Security::Asn1Der.encode_unsigned_integer(extra_zeros).should eq(Bytes[0x02, 0x02, 0x7f, 0x02])
 
       # P1363 <-> DER roundtrip with leading zeros in r and MSB set in s
       raw = Bytes.new(64, 0_u8)
@@ -100,12 +100,12 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
       raw[32] = 0xff_u8
       raw[63] = 0x01_u8
 
-      der_sig = Colonnade::Security::Asn1Der.p1363_to_der(raw).not_nil!
-      roundtripped = Colonnade::Security::Asn1Der.der_to_p1363(der_sig)
+      der_sig = QueryFlow::Security::Asn1Der.p1363_to_der(raw).not_nil!
+      roundtripped = QueryFlow::Security::Asn1Der.der_to_p1363(der_sig)
       roundtripped.should eq(raw)
 
       # Invalid P1363 length returns nil
-      Colonnade::Security::Asn1Der.p1363_to_der(Bytes[1, 2, 3]).should be_nil
+      QueryFlow::Security::Asn1Der.p1363_to_der(Bytes[1, 2, 3]).should be_nil
     end
   end
 
@@ -117,8 +117,8 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
       now = Time.utc(2026, 6, 1, 12, 0, 0)
       claims = {
         "sub"        => JSON::Any.new("svc-oidc"),
-        "iss"        => JSON::Any.new("https://idp.colonnade.dev"),
-        "aud"        => JSON::Any.new("colonnade-api"),
+        "iss"        => JSON::Any.new("https://idp.queryflow.dev"),
+        "aud"        => JSON::Any.new("queryflow-api"),
         "iat"        => JSON::Any.new(now.to_unix - 10),
         "exp"        => JSON::Any.new(now.to_unix + 600),
         "tenant_id"  => JSON::Any.new("acme-oidc"),
@@ -127,28 +127,28 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
         "scopes"     => JSON::Any.new("metrics:read"),
       }
 
-      rs_jwt = Colonnade::Security::AsymmetricJwt.sign_rs256(claims, rsa_priv, kid: "rsa-k1")
-      es_jwt = Colonnade::Security::AsymmetricJwt.sign_es256(claims, ec_priv, kid: "ec-k1")
-      es_jwt_no_kid = Colonnade::Security::AsymmetricJwt.sign_es256(claims, ec_priv)
+      rs_jwt = QueryFlow::Security::AsymmetricJwt.sign_rs256(claims, rsa_priv, kid: "rsa-k1")
+      es_jwt = QueryFlow::Security::AsymmetricJwt.sign_es256(claims, ec_priv, kid: "ec-k1")
+      es_jwt_no_kid = QueryFlow::Security::AsymmetricJwt.sign_es256(claims, ec_priv)
 
       # 1. Verify via static PEM keys
-      pem_jwks = Colonnade::Security::JwksProvider.new
+      pem_jwks = QueryFlow::Security::JwksProvider.new
       pem_jwks.add_pem_public_key(rsa_pub, alg: "RS256", kid: "rsa-k1")
       pem_jwks.add_pem_public_key(ec_pub, alg: "ES256", kid: "ec-k1")
 
-      pem_auth = Colonnade::Security::AuthProvider.new
+      pem_auth = QueryFlow::Security::AuthProvider.new
       pem_auth.configure_jwt(
-        issuer: "https://idp.colonnade.dev",
-        audience: "colonnade-api",
+        issuer: "https://idp.queryflow.dev",
+        audience: "queryflow-api",
         jwks_provider: pem_jwks,
       )
 
-      rs_ctx = pem_auth.authenticate_http(HTTP::Headers{"Authorization" => "Bearer #{rs_jwt}"}, Colonnade::Security::Role::Ingest, now: now)
+      rs_ctx = pem_auth.authenticate_http(HTTP::Headers{"Authorization" => "Bearer #{rs_jwt}"}, QueryFlow::Security::Role::Ingest, now: now)
       rs_ctx.tenant_id.should eq("acme-oidc")
       rs_ctx.principal.should eq("svc-oidc")
       rs_ctx.can_query?.should be_true
 
-      es_ctx = pem_auth.authenticate_http(HTTP::Headers{"Authorization" => "Bearer #{es_jwt}"}, Colonnade::Security::Role::Query, now: now)
+      es_ctx = pem_auth.authenticate_http(HTTP::Headers{"Authorization" => "Bearer #{es_jwt}"}, QueryFlow::Security::Role::Query, now: now)
       es_ctx.tenant_id.should eq("acme-oidc")
       es_ctx.has_scope?("metrics:read").should be_true
 
@@ -186,14 +186,14 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
         ],
       }.to_json
 
-      json_jwks = Colonnade::Security::JwksProvider.new
+      json_jwks = QueryFlow::Security::JwksProvider.new
       loaded = json_jwks.load_jwks_json(jwks_json, now: now)
       loaded.size.should eq(2)
 
-      json_auth = Colonnade::Security::AuthProvider.new
+      json_auth = QueryFlow::Security::AuthProvider.new
       json_auth.configure_jwt(
-        issuer: "https://idp.colonnade.dev",
-        audience: "colonnade-api",
+        issuer: "https://idp.queryflow.dev",
+        audience: "queryflow-api",
         jwks_provider: json_jwks,
       )
 
@@ -202,12 +202,12 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
 
       # 3. Reject tampered signatures
       tampered_rs = rs_jwt[0...-6] + "AAAAAA"
-      expect_raises(Colonnade::Security::AuthenticationError, /Invalid JWT signature/) do
+      expect_raises(QueryFlow::Security::AuthenticationError, /Invalid JWT signature/) do
         json_auth.authenticate_jwt(tampered_rs, now: now)
       end
 
       tampered_es = es_jwt[0...-6] + "BBBBBB"
-      expect_raises(Colonnade::Security::AuthenticationError, /Invalid JWT signature/) do
+      expect_raises(QueryFlow::Security::AuthenticationError, /Invalid JWT signature/) do
         json_auth.authenticate_jwt(tampered_es, now: now)
       end
 
@@ -215,20 +215,20 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
       none_header = Base64.urlsafe_encode(%({"alg":"none","typ":"JWT"}), padding: false)
       payload_b64 = Base64.urlsafe_encode(claims.to_json, padding: false)
       none_jwt = "#{none_header}.#{payload_b64}."
-      expect_raises(Colonnade::Security::AuthenticationError, /Unsupported JWT algorithm/) do
+      expect_raises(QueryFlow::Security::AuthenticationError, /Unsupported JWT algorithm/) do
         json_auth.authenticate_jwt(none_jwt, now: now)
       end
 
       # 5. Reject HS256 token when only JWKS (no secret) is configured
-      hs_jwt = Colonnade::Security::AuthProvider.sign_jwt(claims, "some-secret")
-      expect_raises(Colonnade::Security::AuthenticationError, /Unsupported JWT algorithm/) do
+      hs_jwt = QueryFlow::Security::AuthProvider.sign_jwt(claims, "some-secret")
+      expect_raises(QueryFlow::Security::AuthenticationError, /Unsupported JWT algorithm/) do
         json_auth.authenticate_jwt(hs_jwt, now: now)
       end
 
       # 6. Reject RS256 token when only HS256 secret (no JWKS) is configured
-      hs_only_auth = Colonnade::Security::AuthProvider.new
+      hs_only_auth = QueryFlow::Security::AuthProvider.new
       hs_only_auth.configure_jwt("some-secret")
-      expect_raises(Colonnade::Security::AuthenticationError, /Unsupported JWT algorithm/) do
+      expect_raises(QueryFlow::Security::AuthenticationError, /Unsupported JWT algorithm/) do
         hs_only_auth.authenticate_jwt(rs_jwt, now: now)
       end
 
@@ -236,14 +236,14 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
       parts = rs_jwt.split('.')
       bad_alg_header = Base64.urlsafe_encode(%({"alg":"ES256","typ":"JWT","kid":"rsa-k1"}), padding: false)
       mismatched_jwt = "#{bad_alg_header}.#{parts[1]}.#{parts[2]}"
-      expect_raises(Colonnade::Security::AuthenticationError, /Invalid JWT signature/) do
+      expect_raises(QueryFlow::Security::AuthenticationError, /Invalid JWT signature/) do
         json_auth.authenticate_jwt(mismatched_jwt, now: now)
       end
 
       # 8. Mixed HS256 + JWKS works simultaneously
-      mixed_auth = Colonnade::Security::AuthProvider.new
+      mixed_auth = QueryFlow::Security::AuthProvider.new
       mixed_auth.configure_jwt(secret: "shared-hs-secret", jwks_provider: json_jwks)
-      mixed_auth.authenticate_jwt(Colonnade::Security::AuthProvider.sign_jwt(claims, "shared-hs-secret"), now: now).tenant_id.should eq("acme-oidc")
+      mixed_auth.authenticate_jwt(QueryFlow::Security::AuthProvider.sign_jwt(claims, "shared-hs-secret"), now: now).tenant_id.should eq("acme-oidc")
       mixed_auth.authenticate_jwt(rs_jwt, now: now).tenant_id.should eq("acme-oidc")
       mixed_auth.authenticate_jwt(es_jwt, now: now).tenant_id.should eq("acme-oidc")
     end
@@ -265,7 +265,7 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
       current_doc = jwks_v1
       fetch_count = 0
 
-      provider = Colonnade::Security::JwksProvider.new(
+      provider = QueryFlow::Security::JwksProvider.new(
         jwks_url: "https://idp.example/.well-known/jwks.json",
         refresh_interval: 5.minutes,
         min_unknown_kid_refresh_interval: 30.seconds,
@@ -275,7 +275,7 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
         },
       )
 
-      auth = Colonnade::Security::AuthProvider.new
+      auth = QueryFlow::Security::AuthProvider.new
       auth.configure_jwt(jwks_provider: provider)
 
       t0 = Time.utc(2026, 6, 1, 12, 0, 0)
@@ -285,9 +285,9 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
         "exp"       => JSON::Any.new(t0.to_unix + 3600),
       }
 
-      tok1 = Colonnade::Security::AsymmetricJwt.sign_es256(claims, ec1_priv, kid: "k1")
-      tok2 = Colonnade::Security::AsymmetricJwt.sign_es256(claims, ec2_priv, kid: "k2")
-      tok3 = Colonnade::Security::AsymmetricJwt.sign_es256(claims, ec3_priv, kid: "k3")
+      tok1 = QueryFlow::Security::AsymmetricJwt.sign_es256(claims, ec1_priv, kid: "k1")
+      tok2 = QueryFlow::Security::AsymmetricJwt.sign_es256(claims, ec2_priv, kid: "k2")
+      tok3 = QueryFlow::Security::AsymmetricJwt.sign_es256(claims, ec3_priv, kid: "k3")
 
       # First verification triggers initial fetch (v1)
       auth.authenticate_jwt(tok1, now: t0).tenant_id.should eq("tenant-rot")
@@ -304,7 +304,7 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
 
       # IdP rotates to v3 only 5 seconds later -> unknown kid "k3" is rate-limited (< 30s)
       current_doc = jwks_v3
-      expect_raises(Colonnade::Security::AuthenticationError) do
+      expect_raises(QueryFlow::Security::AuthenticationError) do
         auth.authenticate_jwt(tok3, now: t0 + 20.seconds)
       end
       fetch_count.should eq(2)
@@ -319,21 +319,21 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
     end
   end
 
-  describe Colonnade::Security::ControlPlaneStore do
+  describe QueryFlow::Security::ControlPlaneStore do
     it "manages tenants, hashed API key lifecycles, rotation grace periods, quotas, persistence, reload!, and audit trail" do
-      tmp_dir = File.tempname("colonnade_cp_spec")
+      tmp_dir = File.tempname("queryflow_cp_spec")
       Dir.mkdir_p(tmp_dir)
       state_path = File.join(tmp_dir, "control_plane.json")
 
       begin
-        backend_a = Colonnade::Security::FileControlPlaneBackend.new(state_path)
-        auth_a = Colonnade::Security::AuthProvider.new
-        quota_a = Colonnade::Security::QuotaEnforcer.new(
-          Colonnade::Security::QuotaConfig.new(ingest_bytes_per_sec: 10_000_i64, max_concurrent_queries: 10)
+        backend_a = QueryFlow::Security::FileControlPlaneBackend.new(state_path)
+        auth_a = QueryFlow::Security::AuthProvider.new
+        quota_a = QueryFlow::Security::QuotaEnforcer.new(
+          QueryFlow::Security::QuotaConfig.new(ingest_bytes_per_sec: 10_000_i64, max_concurrent_queries: 10)
         )
-        audit_a = Colonnade::Security::AuditLog.new
+        audit_a = QueryFlow::Security::AuditLog.new
 
-        store_a = Colonnade::Security::ControlPlaneStore.new(
+        store_a = QueryFlow::Security::ControlPlaneStore.new(
           backend: backend_a,
           auth_provider: auth_a,
           quota_enforcer: quota_a,
@@ -347,7 +347,7 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
           tenant_id: "acme",
           display_name: "Acme Corp",
           retention_seconds: 86_400_i64 * 30,
-          quota_override: Colonnade::Security::TenantQuota.new(
+          quota_override: QueryFlow::Security::TenantQuota.new(
             ingest_bytes_per_sec: 500_i64,
             max_concurrent_queries: 1,
           ),
@@ -360,7 +360,7 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
         quota_a.quota_for("acme").max_concurrent_queries.should eq(1)
 
         # Duplicate tenant rejected
-        expect_raises(Colonnade::Security::ControlPlaneError) do
+        expect_raises(QueryFlow::Security::ControlPlaneError) do
           store_a.create_tenant("acme")
         end
 
@@ -368,14 +368,14 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
         key1, secret1 = store_a.create_api_key(
           tenant_id: "acme",
           name: "ingest-agent",
-          roles: [Colonnade::Security::Role::Ingest, Colonnade::Security::Role::Query],
+          roles: [QueryFlow::Security::Role::Ingest, QueryFlow::Security::Role::Query],
           scopes: ["otel:write"],
           actor: "admin-1",
           now: t0,
         )
         secret1.starts_with?("sqk_").should be_true
         key1.key_prefix.should eq(secret1[0, 12])
-        key1.key_hash.should eq(Colonnade::Security::AuthProvider.hash_api_key(secret1))
+        key1.key_hash.should eq(QueryFlow::Security::AuthProvider.hash_api_key(secret1))
 
         # Raw secret MUST NEVER appear in persisted JSON state!
         persisted_json = File.read(state_path)
@@ -383,7 +383,7 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
         persisted_json.should contain(key1.key_hash)
 
         # Key authenticates immediately via synced AuthProvider
-        ctx = auth_a.authenticate_http(HTTP::Headers{"Authorization" => "Bearer #{secret1}"}, Colonnade::Security::Role::Ingest, now: t0)
+        ctx = auth_a.authenticate_http(HTTP::Headers{"Authorization" => "Bearer #{secret1}"}, QueryFlow::Security::Role::Ingest, now: t0)
         ctx.tenant_id.should eq("acme")
         ctx.has_scope?("otel:write").should be_true
 
@@ -415,12 +415,12 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
         auth_a.authenticate_api_key(secret3, now: t0 + 100.seconds).should_not be_nil
 
         # Second node sharing the same FileControlPlaneBackend converges via reload!
-        backend_b = Colonnade::Security::FileControlPlaneBackend.new(state_path)
-        auth_b = Colonnade::Security::AuthProvider.new
-        quota_b = Colonnade::Security::QuotaEnforcer.new(
-          Colonnade::Security::QuotaConfig.new(ingest_bytes_per_sec: 10_000_i64, max_concurrent_queries: 10)
+        backend_b = QueryFlow::Security::FileControlPlaneBackend.new(state_path)
+        auth_b = QueryFlow::Security::AuthProvider.new
+        quota_b = QueryFlow::Security::QuotaEnforcer.new(
+          QueryFlow::Security::QuotaConfig.new(ingest_bytes_per_sec: 10_000_i64, max_concurrent_queries: 10)
         )
-        store_b = Colonnade::Security::ControlPlaneStore.new(
+        store_b = QueryFlow::Security::ControlPlaneStore.new(
           backend: backend_b,
           auth_provider: auth_b,
           quota_enforcer: quota_b,
@@ -436,7 +436,7 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
           "acme",
           display_name: "Acme Enterprise",
           retention_seconds: 86_400_i64 * 90,
-          quota_override: Colonnade::Security::TenantQuota.new(ingest_bytes_per_sec: 2_500_i64, max_concurrent_queries: 4),
+          quota_override: QueryFlow::Security::TenantQuota.new(ingest_bytes_per_sec: 2_500_i64, max_concurrent_queries: 4),
           actor: "admin-1",
           now: t0 + 110.seconds,
         )
@@ -467,7 +467,7 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
           "key.revoke",
           "tenant.delete",
         ])
-        Colonnade::Security::AuditLog.verify_chain(events).should be_true
+        QueryFlow::Security::AuditLog.verify_chain(events).should be_true
 
         # No leftover atomic temp files
         Dir.glob(File.join(tmp_dir, "*.tmp.*")).should be_empty
@@ -477,16 +477,16 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
     end
 
     it "supports standalone add_hashed_api_key and remove_hashed_api_key on AuthProvider" do
-      auth = Colonnade::Security::AuthProvider.new
+      auth = QueryFlow::Security::AuthProvider.new
       raw = "sqk_manual_test_secret_123456"
-      hash = Colonnade::Security::AuthProvider.hash_api_key(raw)
+      hash = QueryFlow::Security::AuthProvider.hash_api_key(raw)
       exp = Time.utc(2026, 6, 1, 13, 0, 0)
 
       auth.add_hashed_api_key(
         key_id: "k-manual",
         key_hash: hash,
         tenant_id: "tenant-x",
-        roles: [Colonnade::Security::Role::Query],
+        roles: [QueryFlow::Security::Role::Query],
         expires_at: exp,
       )
 
@@ -504,19 +504,19 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
     end
   end
 
-  describe Colonnade::Security::AuditLog do
+  describe QueryFlow::Security::AuditLog do
     it "maintains a tamper-evident SHA-256 hash chain, filters recent events, and persists JSONL via FileAuditSink" do
-      tmp_dir = File.tempname("colonnade_audit_spec")
+      tmp_dir = File.tempname("queryflow_audit_spec")
       Dir.mkdir_p(tmp_dir)
       log_path = File.join(tmp_dir, "audit.jsonl")
 
       begin
-        file_sink = Colonnade::Security::FileAuditSink.new(log_path)
+        file_sink = QueryFlow::Security::FileAuditSink.new(log_path)
         forwarded = [] of String
-        cb_sink = Colonnade::Security::CallbackAuditSink.new { |line| forwarded << line }
+        cb_sink = QueryFlow::Security::CallbackAuditSink.new { |line| forwarded << line }
 
-        audit = Colonnade::Security::AuditLog.new(sink: file_sink, max_memory_entries: 4)
-        cb_audit = Colonnade::Security::AuditLog.new(sink: cb_sink)
+        audit = QueryFlow::Security::AuditLog.new(sink: file_sink, max_memory_entries: 4)
+        cb_audit = QueryFlow::Security::AuditLog.new(sink: cb_sink)
 
         t0 = Time.utc(2026, 6, 1, 12, 0, 0)
         e1 = audit.record(action: "auth.failure", actor: "anonymous", tenant_id: "acme", resource: "/v1/sql", outcome: "denied", details: {"reason" => "bad_sig"}, timestamp: t0)
@@ -530,7 +530,7 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
         # Ring buffer bounded to 4 entries (e1 evicted from memory)
         audit.size.should eq(4)
         audit.sequence.should eq(5_i64)
-        e1.prev_hash.should eq(Colonnade::Security::AuditLog::GENESIS_HASH)
+        e1.prev_hash.should eq(QueryFlow::Security::AuditLog::GENESIS_HASH)
         e2.prev_hash.should eq(e1.entry_hash)
         e5.entry_hash.should eq(audit.last_hash)
 
@@ -542,13 +542,13 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
         # Verify chain persisted to disk via FileAuditSink (all 5 entries intact!)
         lines = File.read_lines(log_path)
         lines.size.should eq(5)
-        reloaded = lines.map { |l| Colonnade::Security::AuditEntry.from_json(l) }
-        Colonnade::Security::AuditLog.verify_chain(reloaded).should be_true
+        reloaded = lines.map { |l| QueryFlow::Security::AuditEntry.from_json(l) }
+        QueryFlow::Security::AuditLog.verify_chain(reloaded).should be_true
 
         # Tampering with any field breaks verify_chain
         tampered = reloaded.dup
         orig = tampered[2]
-        tampered[2] = Colonnade::Security::AuditEntry.new(
+        tampered[2] = QueryFlow::Security::AuditEntry.new(
           seq: orig.seq,
           timestamp: orig.timestamp,
           action: orig.action,
@@ -560,16 +560,16 @@ describe "Group 3 & 4: Asymmetric JWT/JWKS, Control Plane, Audit Log, Structured
           prev_hash: orig.prev_hash,
           entry_hash: orig.entry_hash,
         )
-        Colonnade::Security::AuditLog.verify_chain(tampered).should be_false
+        QueryFlow::Security::AuditLog.verify_chain(tampered).should be_false
 
         # Deleting a middle entry breaks verify_chain
         missing_middle = [reloaded[0], reloaded[1], reloaded[3], reloaded[4]]
-        Colonnade::Security::AuditLog.verify_chain(missing_middle).should be_false
+        QueryFlow::Security::AuditLog.verify_chain(missing_middle).should be_false
 
         # CallbackAuditSink receives JSONL lines
         cb_audit.record(action: "tenant.create", actor: "sys", tenant_id: "gamma", resource: "tenant:gamma")
         forwarded.size.should eq(1)
-        Colonnade::Security::AuditEntry.from_json(forwarded[0]).tenant_id.should eq("gamma")
+        QueryFlow::Security::AuditEntry.from_json(forwarded[0]).tenant_id.should eq("gamma")
       ensure
         FileUtils.rm_rf(tmp_dir)
       end

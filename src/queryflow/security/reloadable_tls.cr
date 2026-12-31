@@ -3,7 +3,7 @@ require "openssl"
 require "socket"
 require "sync"
 
-module Colonnade
+module QueryFlow
   module Security
     # Thread-safe wrapper around `OpenSSL::SSL::Context::Server` supporting
     # zero-downtime certificate and private-key hot-reload from disk (e.g., via
@@ -15,7 +15,7 @@ module Colonnade
     # `OpenSSL::SSL::Context::Server`.
     #
     # ```
-    # tls = Colonnade::Security::ReloadableTlsContext.new(
+    # tls = QueryFlow::Security::ReloadableTlsContext.new(
     #   cert_path: "/etc/tls/tls.crt",
     #   key_path: "/etc/tls/tls.key",
     #   poll_interval: 30.seconds,
@@ -256,8 +256,8 @@ module Colonnade
     #
     # ```
     # tcp = TCPServer.new("127.0.0.1", 8443)
-    # tls_ctx = Colonnade::Security::ReloadableTlsContext.new("/etc/tls/tls.crt", "/etc/tls/tls.key")
-    # tls_server = Colonnade::Security::ReloadableTlsServer.new(tcp, tls_ctx)
+    # tls_ctx = QueryFlow::Security::ReloadableTlsContext.new("/etc/tls/tls.crt", "/etc/tls/tls.key")
+    # tls_server = QueryFlow::Security::ReloadableTlsServer.new(tcp, tls_ctx)
     # ```
     class ReloadableTlsServer
       include ::Socket::Server

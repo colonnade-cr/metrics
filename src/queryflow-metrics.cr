@@ -1,25 +1,25 @@
-require "colonnade-engine"
-require "./colonnade/metrics/execution_metrics"
-require "./colonnade/metrics/system_catalog"
-require "./colonnade/security/tenant_context"
-require "./colonnade/security/jwks"
-require "./colonnade/security/auth_provider"
-require "./colonnade/security/quota"
-require "./colonnade/security/usage_meter"
-require "./colonnade/security/audit_log"
-require "./colonnade/security/control_plane"
-require "./colonnade/security/reloadable_tls"
-require "./colonnade/rules/rules_engine"
+require "queryflow-engine"
+require "./queryflow/metrics/execution_metrics"
+require "./queryflow/metrics/system_catalog"
+require "./queryflow/security/tenant_context"
+require "./queryflow/security/jwks"
+require "./queryflow/security/auth_provider"
+require "./queryflow/security/quota"
+require "./queryflow/security/usage_meter"
+require "./queryflow/security/audit_log"
+require "./queryflow/security/control_plane"
+require "./queryflow/security/reloadable_tls"
+require "./queryflow/rules/rules_engine"
 
-module Colonnade
+module QueryFlow
   # Per-operator execution metrics, `EXPLAIN ANALYZE` instrumentation,
   # `QueryRegistry`, and virtual `system.tables` / `system.queries` /
-  # `system.metrics` introspection tables for Colonnade.
+  # `system.metrics` introspection tables for QueryFlow.
   #
   # ```
-  # require "colonnade-metrics"
+  # require "queryflow-metrics"
   #
-  # session = Colonnade::Session.new
+  # session = QueryFlow::Session.new
   # registry = session.register_system_schema
   #
   # batches, tree, record = registry.execute_with_metrics(
@@ -37,8 +37,8 @@ module Colonnade
   # control-plane storage, and zero-downtime TLS certificate hot-reload.
   #
   # ```
-  # auth = Colonnade::Security::AuthProvider.new
-  # auth.add_api_key("secret-key", tenant_id: "acme", roles: [Colonnade::Security::Role::Query])
+  # auth = QueryFlow::Security::AuthProvider.new
+  # auth.add_api_key("secret-key", tenant_id: "acme", roles: [QueryFlow::Security::Role::Query])
   # ctx = auth.authenticate_api_key("secret-key")
   # ```
   module Security
@@ -48,12 +48,12 @@ module Colonnade
   # `Pending -> Firing -> Resolved` hysteresis, silences, and webhook/callback sinks.
   #
   # ```
-  # engine = Colonnade::Rules::RulesEngine.new(session)
+  # engine = QueryFlow::Rules::RulesEngine.new(session)
   # engine.add_alert_rule(
-  #   Colonnade::Rules::AlertRule.new(
+  #   QueryFlow::Rules::AlertRule.new(
   #     name: "high_errors",
   #     sql: "SELECT COUNT(*) AS errs FROM logs WHERE level = 'ERROR'",
-  #     condition: Colonnade::Rules::AlertCondition.threshold("errs", Colonnade::Rules::ComparisonOp::GreaterThan, 10.0),
+  #     condition: QueryFlow::Rules::AlertCondition.threshold("errs", QueryFlow::Rules::ComparisonOp::GreaterThan, 10.0),
   #   )
   # )
   # engine.evaluate_all
@@ -75,7 +75,7 @@ module Colonnade
     # materialized `RecordBatch`es alongside the formatted `EXPLAIN ANALYZE` tree.
     #
     # ```
-    # session = Colonnade::Session.new
+    # session = QueryFlow::Session.new
     # batches, tree = session.explain_analyze("SELECT 1 + 1 AS sum")
     # puts tree
     # batches.each(&.release)

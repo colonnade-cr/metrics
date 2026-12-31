@@ -1,8 +1,8 @@
-# colonnade-metrics
+# queryflow-metrics
 
-Per-operator execution instrumentation, `EXPLAIN ANALYZE`, virtual `system.*` introspection tables, multi-tenant security primitives, and continuous alerting/recording rules for Colonnade—combining Apache DataFusion's `ExecutionPlanMetricsSet` / `EXPLAIN ANALYZE` with production observability and governance building blocks.
+Per-operator execution instrumentation, `EXPLAIN ANALYZE`, virtual `system.*` introspection tables, multi-tenant security primitives, and continuous alerting/recording rules for QueryFlow—combining Apache DataFusion's `ExecutionPlanMetricsSet` / `EXPLAIN ANALYZE` with production observability and governance building blocks.
 
-Built on [`colonnade-cr/engine`](https://github.com/colonnade-cr/engine).
+Built on [`queryflow-cr/engine`](https://github.com/queryflow-cr/engine).
 
 ## Features
 
@@ -10,7 +10,7 @@ Built on [`colonnade-cr/engine`](https://github.com/colonnade-cr/engine).
 - **Virtual `system.*` catalog (`SystemSchemaProvider`, `SystemCatalogProvider`):** `Session#register_system_schema` exposes live `system.tables`, `system.queries`, and `system.metrics` SQL tables backed by `QueryRegistry`.
 - **Multi-tenant authentication & TLS (`TenantContext`, `Role`, `AuthProvider`, `JwksProvider`, `ReloadableTlsContext`, `ReloadableTlsServer`):** Supports constant-time static and SHA-256 hashed API keys, `HS256` / `RS256` / `ES256` JWT verification with auto-refreshing OIDC/JWKS endpoints, strict tenant-header RBAC, and zero-downtime TLS certificate hot-reload.
 - **Quotas, metering, control plane & audit logging (`QuotaEnforcer`, `UsageMeter`, `ControlPlaneStore`, `AuditLog`):** Token-bucket ingest rate limits, active series cardinality caps, query concurrency/memory/scan budgets, Prometheus/JSON usage metering, optimistic CAS tenant & API key lifecycle management, and tamper-evident SHA-256 hash-chained JSONL audit logs.
-- **Continuous alerting & recording rules (`Colonnade::Rules::RulesEngine`):** Evaluates periodic `RecordingRule`s into `MaterializedTargetTable`s and `AlertRule`s through a `Pending -> Firing -> Resolved` state machine with `Silence` suppression and `WebhookAlertSink` / `CallbackAlertSink` dispatch.
+- **Continuous alerting & recording rules (`QueryFlow::Rules::RulesEngine`):** Evaluates periodic `RecordingRule`s into `MaterializedTargetTable`s and `AlertRule`s through a `Pending -> Firing -> Resolved` state machine with `Silence` suppression and `WebhookAlertSink` / `CallbackAlertSink` dispatch.
 
 ## Installation
 
@@ -18,8 +18,8 @@ Add this to your application's `shard.yml`:
 
 ```yaml
 dependencies:
-  colonnade-metrics:
-    github: colonnade-cr/metrics
+  queryflow-metrics:
+    github: queryflow-cr/metrics
     branch: main
 ```
 
@@ -28,9 +28,9 @@ dependencies:
 ## Quick Example
 
 ```crystal
-require "colonnade-metrics"
+require "queryflow-metrics"
 
-session = Colonnade::Session.new
+session = QueryFlow::Session.new
 registry = session.register_system_schema
 
 batches, tree, record = registry.execute_with_metrics(

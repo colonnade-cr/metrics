@@ -2,17 +2,17 @@ require "file_utils"
 require "json"
 require "random/secure"
 require "sync"
-require "colonnade-engine"
+require "queryflow-engine"
 require "./tenant_context"
 require "./auth_provider"
 require "./quota"
 require "./audit_log"
 
-module Colonnade
+module QueryFlow
   module Security
     # Raised on invalid or conflicting control-plane operations (e.g., duplicate tenant,
     # missing tenant/key, or rotating an already-revoked key).
-    class ControlPlaneError < Colonnade::Error
+    class ControlPlaneError < QueryFlow::Error
     end
 
     # Raised when optimistic CAS commit retries are exhausted due to sustained
@@ -222,10 +222,10 @@ module Colonnade
       # Optional per-tenant `TenantQuota` (`QuotaConfig`) override.
       getter quota_override : TenantQuota?
       # UTC timestamp when this tenant was created.
-      @[JSON::Field(converter: Colonnade::Security::AuditTimestampConverter)]
+      @[JSON::Field(converter: QueryFlow::Security::AuditTimestampConverter)]
       getter created_at : Time
       # UTC timestamp when this tenant record was last modified.
-      @[JSON::Field(converter: Colonnade::Security::AuditTimestampConverter)]
+      @[JSON::Field(converter: QueryFlow::Security::AuditTimestampConverter)]
       getter updated_at : Time
 
       # Creates a `TenantRecord` with the given metadata and optional overrides.
@@ -280,13 +280,13 @@ module Colonnade
       # Project identifier bound to this key.
       getter project_id : String = "default"
       # UTC timestamp when this key was created.
-      @[JSON::Field(converter: Colonnade::Security::AuditTimestampConverter)]
+      @[JSON::Field(converter: QueryFlow::Security::AuditTimestampConverter)]
       getter created_at : Time
       # Optional UTC expiration timestamp.
-      @[JSON::Field(converter: Colonnade::Security::AuditTimestampConverter)]
+      @[JSON::Field(converter: QueryFlow::Security::AuditTimestampConverter)]
       getter expires_at : Time?
       # Optional UTC revocation timestamp.
-      @[JSON::Field(converter: Colonnade::Security::AuditTimestampConverter)]
+      @[JSON::Field(converter: QueryFlow::Security::AuditTimestampConverter)]
       getter revoked_at : Time?
       # Key ID of the predecessor key if this key was created via rotation.
       getter rotated_from : String?
@@ -354,7 +354,7 @@ module Colonnade
       include JSON::Serializable
 
       getter version : Int64 = 0_i64
-      @[JSON::Field(converter: Colonnade::Security::AuditTimestampConverter)]
+      @[JSON::Field(converter: QueryFlow::Security::AuditTimestampConverter)]
       getter updated_at : Time
       getter tenants : Hash(String, TenantRecord)
       getter api_keys : Hash(String, ManagedApiKey)
@@ -378,10 +378,10 @@ module Colonnade
     # zero lost updates.
     #
     # ```
-    # auth = Colonnade::Security::AuthProvider.new
-    # store = Colonnade::Security::ControlPlaneStore.new(auth_provider: auth)
+    # auth = QueryFlow::Security::AuthProvider.new
+    # store = QueryFlow::Security::ControlPlaneStore.new(auth_provider: auth)
     # store.create_tenant("acme", display_name: "Acme Corp")
-    # key, raw_secret = store.create_api_key("acme", name: "ci", roles: [Colonnade::Security::Role::Ingest])
+    # key, raw_secret = store.create_api_key("acme", name: "ci", roles: [QueryFlow::Security::Role::Ingest])
     # ctx = auth.authenticate_api_key(raw_secret)
     # ```
     class ControlPlaneStore

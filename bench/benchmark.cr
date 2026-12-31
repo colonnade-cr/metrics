@@ -1,5 +1,5 @@
 require "json"
-require "../src/colonnade-metrics"
+require "../src/queryflow-metrics"
 
 private struct BenchResult
   include JSON::Serializable
@@ -99,16 +99,16 @@ results = [] of BenchResult
 sink = 0_i64
 
 # 1. HS256 JWT verification (10k tokens/iter)
-secret = "colonnade-bench-hs256-signing-secret-256bit-key"
-auth = Colonnade::Security::AuthProvider.new
-auth.configure_jwt(secret, issuer: "https://auth.colonnade.dev", audience: "colonnade-api", leeway_seconds: 5_i64)
+secret = "queryflow-bench-hs256-signing-secret-256bit-key"
+auth = QueryFlow::Security::AuthProvider.new
+auth.configure_jwt(secret, issuer: "https://auth.queryflow.dev", audience: "queryflow-api", leeway_seconds: 5_i64)
 jwt_now = Time.utc(2026, 6, 1, 12, 0, 0)
 
 tokens = Array(String).new(16) do |i|
   claims = {
     "sub"        => JSON::Any.new("svc-worker-#{i}"),
-    "iss"        => JSON::Any.new("https://auth.colonnade.dev"),
-    "aud"        => JSON::Any.new("colonnade-api"),
+    "iss"        => JSON::Any.new("https://auth.queryflow.dev"),
+    "aud"        => JSON::Any.new("queryflow-api"),
     "iat"        => JSON::Any.new(jwt_now.to_unix - 10),
     "nbf"        => JSON::Any.new(jwt_now.to_unix - 5),
     "exp"        => JSON::Any.new(jwt_now.to_unix + 3600),
@@ -117,7 +117,7 @@ tokens = Array(String).new(16) do |i|
     "roles"      => JSON::Any.new([JSON::Any.new("ingest"), JSON::Any.new("query")]),
     "scopes"     => JSON::Any.new("metrics:read traces:write"),
   }
-  Colonnade::Security::AuthProvider.sign_jwt(claims, secret)
+  QueryFlow::Security::AuthProvider.sign_jwt(claims, secret)
 end
 
 results << run_bench("auth_jwt_hs256_verify_10k", 10_000_i64, "tokens/s", warmup: 2, iterations: 10) do
@@ -130,8 +130,8 @@ results << run_bench("auth_jwt_hs256_verify_10k", 10_000_i64, "tokens/s", warmup
 end
 
 # 2. Multi-tenant QuotaEnforcer rate-limit checks (100k ops/iter)
-enforcer = Colonnade::Security::QuotaEnforcer.new(
-  Colonnade::Security::QuotaConfig.new(
+enforcer = QueryFlow::Security::QuotaEnforcer.new(
+  QueryFlow::Security::QuotaConfig.new(
     ingest_bytes_per_sec: 100_000_000_000_000_i64,
     ingest_events_per_sec: 100_000_000_000_i64,
     max_active_series: 1_000_000_i64,
@@ -166,7 +166,7 @@ details_pool = [
 ]
 
 results << run_bench("audit_log_hash_chain_10k", 10_000_i64, "entries/s", warmup: 2, iterations: 10) do
-  audit = Colonnade::Security::AuditLog.new(max_memory_entries: 10_000)
+  audit = QueryFlow::Security::AuditLog.new(max_memory_entries: 10_000)
   10_000.times do |i|
     idx = i & 3
     audit.record(
@@ -180,10 +180,10 @@ results << run_bench("audit_log_hash_chain_10k", 10_000_i64, "entries/s", warmup
     )
   end
   entries = audit.recent(limit: 10_000)
-  ok = Colonnade::Security::AuditLog.verify_chain(entries)
+  ok = QueryFlow::Security::AuditLog.verify_chain(entries)
   raise "Audit chain verification failed!" unless ok
   sink &+= entries.size
 end
 
 raise "unreachable" if sink == -1_i64
-print_report(BenchReport.new("colonnade-metrics", results), json_mode)
+print_report(BenchReport.new("queryflow-metrics", results), json_mode)

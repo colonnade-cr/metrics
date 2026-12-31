@@ -1,11 +1,11 @@
 require "set"
 
-module Colonnade
+module QueryFlow
   module Security
-    # Role-based access control roles for Colonnade multi-tenant endpoints.
+    # Role-based access control roles for QueryFlow multi-tenant endpoints.
     #
     # ```
-    # role = Colonnade::Security::Role.parse?("writer") # => Colonnade::Security::Role::Ingest
+    # role = QueryFlow::Security::Role.parse?("writer") # => QueryFlow::Security::Role::Ingest
     # ```
     enum Role : UInt8
       # Permission to write/ingest telemetry data.
@@ -37,10 +37,10 @@ module Colonnade
     # continuous alerting/recording rules.
     #
     # ```
-    # ctx = Colonnade::Security::TenantContext.new(
+    # ctx = QueryFlow::Security::TenantContext.new(
     #   tenant_id: "acme",
     #   principal: "svc-ingest",
-    #   roles: Set{Colonnade::Security::Role::Ingest, Colonnade::Security::Role::Query},
+    #   roles: Set{QueryFlow::Security::Role::Ingest, QueryFlow::Security::Role::Query},
     # )
     # ctx.can_ingest? # => true
     # ctx.admin?      # => false
