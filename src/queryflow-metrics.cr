@@ -89,6 +89,17 @@ module QueryFlow
       {batches, instrumented.explain_analyze}
     end
 
+    # Scoped block form of `#explain_analyze`: yields `(batches, formatted_tree)`
+    # and deterministically releases all batches when the block exits.
+    def explain_analyze(sql : String, & : Array(Arrow::RecordBatch), String -> U) : U forall U
+      batches, tree = explain_analyze(sql)
+      begin
+        yield batches, tree
+      ensure
+        batches.each(&.release)
+      end
+    end
+
     # Hook called by SQL `EXPLAIN ANALYZE` in `SqlToRel`.
     def run_explain_analyze(phys : ExecutionPlan) : String?
       exec_plan = phys.output_partitions > 1 ? Physical::CoalescePartitionsExec.new(phys) : phys
