@@ -544,6 +544,23 @@ module QueryFlow
       # puts "#{rec.query_id} (#{rec.state}) in #{QueryFlow::Metrics.format_duration(rec.duration_ns)}"
       # batches.each(&.release)
       # ```
+      # Scoped block form of `#execute_with_metrics`: executes `sql`, yields
+      # `(batches, explain, record)` to the block, and deterministically releases
+      # every batch when the block exits.
+      def execute_with_metrics(
+        session : Session,
+        sql : String,
+        cancellation : CancellationToken = CancellationToken.new,
+        & : Array(Arrow::RecordBatch), String, QueryRecord -> U
+      ) : U forall U
+        batches, tree, record = execute_with_metrics(session, sql, cancellation: cancellation)
+        begin
+          yield batches, tree, record
+        ensure
+          batches.each(&.release)
+        end
+      end
+
       def execute_with_metrics(
         session : Session,
         sql : String,
