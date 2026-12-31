@@ -1,4 +1,4 @@
-name: colonnade-metrics
+name: queryflow-metrics
 version: 0.1.0
 
 authors:
@@ -6,12 +6,12 @@ authors:
 
 description: |
   Per-operator execution metrics, SQL EXPLAIN ANALYZE instrumentation,
-  QueryRegistry, and virtual system.tables / system.queries / system.metrics catalog for Colonnade.
+  QueryRegistry, and virtual system.tables / system.queries / system.metrics catalog for QueryFlow.
 
 crystal: '>= 1.22.0'
 license: MIT
 
 dependencies:
-  colonnade-engine:
-    github: colonnade-cr/engine
+  queryflow-engine:
+    github: queryflow-cr/engine
     branch: main

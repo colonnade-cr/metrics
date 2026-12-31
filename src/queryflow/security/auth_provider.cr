@@ -6,20 +6,20 @@ require "http/headers"
 require "json"
 require "openssl/hmac"
 require "sync"
-require "colonnade-engine"
+require "queryflow-engine"
 require "./fast_sha256"
 require "./tenant_context"
 require "./jwks"
 
-module Colonnade
+module QueryFlow
   module Security
     # Raised when caller credentials are missing, malformed, expired, or invalid (HTTP 401).
-    class AuthenticationError < Colonnade::Error
+    class AuthenticationError < QueryFlow::Error
     end
 
     # Raised when an authenticated principal lacks required roles/scopes or attempts
     # unauthorized cross-tenant access (HTTP 403).
-    class AuthorizationError < Colonnade::Error
+    class AuthorizationError < QueryFlow::Error
     end
 
     # Scoped static API key binding credentials to a tenant, project, roles, and scopes.
@@ -177,12 +177,12 @@ module Colonnade
     #   for authenticated `Role::Admin` or explicitly trusted keys.
     #
     # ```
-    # auth = Colonnade::Security::AuthProvider.new
-    # auth.add_api_key("secret-123", tenant_id: "acme", roles: [Colonnade::Security::Role::Query])
-    # auth.configure_jwt(secret: "jwt-signing-secret", issuer: "colonnade")
+    # auth = QueryFlow::Security::AuthProvider.new
+    # auth.add_api_key("secret-123", tenant_id: "acme", roles: [QueryFlow::Security::Role::Query])
+    # auth.configure_jwt(secret: "jwt-signing-secret", issuer: "queryflow")
     #
     # headers = HTTP::Headers{"Authorization" => "ApiKey secret-123"}
-    # ctx = auth.authenticate_http(headers, required_role: Colonnade::Security::Role::Query)
+    # ctx = auth.authenticate_http(headers, required_role: QueryFlow::Security::Role::Query)
     # ctx.tenant_id # => "acme"
     # ```
     class AuthProvider
@@ -458,10 +458,10 @@ module Colonnade
       # `roles`, and `scopes`.
       #
       # ```
-      # auth = Colonnade::Security::AuthProvider.new
-      # auth.configure_jwt(secret: "my-secret", issuer: "colonnade")
-      # token = Colonnade::Security::AuthProvider.sign_jwt(
-      #   {"iss" => JSON::Any.new("colonnade"), "tenant_id" => JSON::Any.new("acme")},
+      # auth = QueryFlow::Security::AuthProvider.new
+      # auth.configure_jwt(secret: "my-secret", issuer: "queryflow")
+      # token = QueryFlow::Security::AuthProvider.sign_jwt(
+      #   {"iss" => JSON::Any.new("queryflow"), "tenant_id" => JSON::Any.new("acme")},
       #   "my-secret",
       # )
       # ctx = auth.authenticate_jwt(token)

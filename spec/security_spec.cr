@@ -1,13 +1,13 @@
 require "./spec_helper"
 
-describe Colonnade::Security do
-  describe Colonnade::Security::TenantContext do
+describe QueryFlow::Security do
+  describe QueryFlow::Security::TenantContext do
     it "checks roles and admin privileges" do
-      ctx = Colonnade::Security::TenantContext.new(
+      ctx = QueryFlow::Security::TenantContext.new(
         tenant_id: "acme",
         project_id: "prod",
         principal: "svc-ingest",
-        roles: Set{Colonnade::Security::Role::Ingest},
+        roles: Set{QueryFlow::Security::Role::Ingest},
         scopes: Set{"otel:write"},
       )
       ctx.can_ingest?.should be_true
@@ -16,9 +16,9 @@ describe Colonnade::Security do
       ctx.has_scope?("otel:write").should be_true
       ctx.has_scope?("sql:read").should be_false
 
-      admin = Colonnade::Security::TenantContext.new(
+      admin = QueryFlow::Security::TenantContext.new(
         tenant_id: "root",
-        roles: Set{Colonnade::Security::Role::Admin},
+        roles: Set{QueryFlow::Security::Role::Admin},
       )
       admin.admin?.should be_true
       admin.can_ingest?.should be_true
@@ -27,29 +27,29 @@ describe Colonnade::Security do
     end
   end
 
-  describe Colonnade::Security::AuthProvider do
+  describe QueryFlow::Security::AuthProvider do
     it "authenticates scoped API keys with constant-time comparison and enforces RBAC" do
-      auth = Colonnade::Security::AuthProvider.new
-      auth.add_api_key("ingest-secret-1", "tenant-a", [Colonnade::Security::Role::Ingest], project_id: "p1")
-      auth.add_api_key("query-secret-2", "tenant-b", [Colonnade::Security::Role::Query])
-      auth.add_api_key("admin-secret-3", "platform", [Colonnade::Security::Role::Admin])
+      auth = QueryFlow::Security::AuthProvider.new
+      auth.add_api_key("ingest-secret-1", "tenant-a", [QueryFlow::Security::Role::Ingest], project_id: "p1")
+      auth.add_api_key("query-secret-2", "tenant-b", [QueryFlow::Security::Role::Query])
+      auth.add_api_key("admin-secret-3", "platform", [QueryFlow::Security::Role::Admin])
 
       # Never trusts unauthenticated tenant headers
       unauth_headers = HTTP::Headers{"X-Scope-OrgID" => "tenant-a", "X-Tenant-Id" => "tenant-a"}
-      expect_raises(Colonnade::Security::AuthenticationError) do
-        auth.authenticate_http(unauth_headers, Colonnade::Security::Role::Ingest)
+      expect_raises(QueryFlow::Security::AuthenticationError) do
+        auth.authenticate_http(unauth_headers, QueryFlow::Security::Role::Ingest)
       end
 
       # Valid ingest key via Authorization: Bearer
       headers = HTTP::Headers{"Authorization" => "Bearer ingest-secret-1"}
-      ctx = auth.authenticate_http(headers, Colonnade::Security::Role::Ingest)
+      ctx = auth.authenticate_http(headers, QueryFlow::Security::Role::Ingest)
       ctx.tenant_id.should eq("tenant-a")
       ctx.project_id.should eq("p1")
       ctx.can_ingest?.should be_true
 
       # Wrong role -> AuthorizationError
-      expect_raises(Colonnade::Security::AuthorizationError) do
-        auth.authenticate_http(headers, Colonnade::Security::Role::Query)
+      expect_raises(QueryFlow::Security::AuthorizationError) do
+        auth.authenticate_http(headers, QueryFlow::Security::Role::Query)
       end
 
       # Non-admin key attempting X-Scope-OrgID spoofing -> AuthorizationError
@@ -57,8 +57,8 @@ describe Colonnade::Security do
         "X-API-Key"     => "ingest-secret-1",
         "X-Scope-OrgID" => "tenant-b",
       }
-      expect_raises(Colonnade::Security::AuthorizationError) do
-        auth.authenticate_http(spoof_headers, Colonnade::Security::Role::Ingest)
+      expect_raises(QueryFlow::Security::AuthorizationError) do
+        auth.authenticate_http(spoof_headers, QueryFlow::Security::Role::Ingest)
       end
 
       # Same tenant header matching key's own tenant is allowed
@@ -73,21 +73,21 @@ describe Colonnade::Security do
         "Authorization" => "ApiKey admin-secret-3",
         "X-Scope-OrgID" => "tenant-z",
       }
-      admin_ctx = auth.authenticate_http(admin_headers, Colonnade::Security::Role::Query)
+      admin_ctx = auth.authenticate_http(admin_headers, QueryFlow::Security::Role::Query)
       admin_ctx.tenant_id.should eq("tenant-z")
       admin_ctx.admin?.should be_true
     end
 
     it "validates HS256 JWT signature, exp, nbf, iss, aud, tenant_id, and roles" do
       secret = "super-secret-signing-key-256bit"
-      auth = Colonnade::Security::AuthProvider.new
-      auth.configure_jwt(secret, issuer: "https://auth.colonnade.dev", audience: "colonnade-api", leeway_seconds: 5_i64)
+      auth = QueryFlow::Security::AuthProvider.new
+      auth.configure_jwt(secret, issuer: "https://auth.queryflow.dev", audience: "queryflow-api", leeway_seconds: 5_i64)
 
       now = Time.utc(2026, 6, 1, 12, 0, 0)
       valid_claims = {
         "sub"        => JSON::Any.new("user-42"),
-        "iss"        => JSON::Any.new("https://auth.colonnade.dev"),
-        "aud"        => JSON::Any.new([JSON::Any.new("colonnade-api"), JSON::Any.new("other")]),
+        "iss"        => JSON::Any.new("https://auth.queryflow.dev"),
+        "aud"        => JSON::Any.new([JSON::Any.new("queryflow-api"), JSON::Any.new("other")]),
         "iat"        => JSON::Any.new(now.to_unix - 10),
         "nbf"        => JSON::Any.new(now.to_unix - 5),
         "exp"        => JSON::Any.new(now.to_unix + 300),
@@ -96,9 +96,9 @@ describe Colonnade::Security do
         "roles"      => JSON::Any.new([JSON::Any.new("ingest"), JSON::Any.new("query")]),
         "scopes"     => JSON::Any.new("metrics:read traces:write"),
       }
-      jwt = Colonnade::Security::AuthProvider.sign_jwt(valid_claims, secret)
+      jwt = QueryFlow::Security::AuthProvider.sign_jwt(valid_claims, secret)
 
-      ctx = auth.authenticate_http(HTTP::Headers{"Authorization" => "Bearer #{jwt}"}, Colonnade::Security::Role::Query, now: now)
+      ctx = auth.authenticate_http(HTTP::Headers{"Authorization" => "Bearer #{jwt}"}, QueryFlow::Security::Role::Query, now: now)
       ctx.tenant_id.should eq("acme-corp")
       ctx.project_id.should eq("observability")
       ctx.principal.should eq("user-42")
@@ -108,42 +108,42 @@ describe Colonnade::Security do
 
       # Tampered signature fails
       bad_sig = jwt[0...-4] + "AAAA"
-      expect_raises(Colonnade::Security::AuthenticationError) do
+      expect_raises(QueryFlow::Security::AuthenticationError) do
         auth.authenticate_jwt(bad_sig, now: now)
       end
 
       # Expired JWT fails
       expired_claims = valid_claims.merge({"exp" => JSON::Any.new(now.to_unix - 100)})
-      expired_jwt = Colonnade::Security::AuthProvider.sign_jwt(expired_claims, secret)
-      expect_raises(Colonnade::Security::AuthenticationError, /expired/) do
+      expired_jwt = QueryFlow::Security::AuthProvider.sign_jwt(expired_claims, secret)
+      expect_raises(QueryFlow::Security::AuthenticationError, /expired/) do
         auth.authenticate_jwt(expired_jwt, now: now)
       end
 
       # Not-yet-valid JWT (nbf in future) fails
       future_claims = valid_claims.merge({"nbf" => JSON::Any.new(now.to_unix + 100)})
-      future_jwt = Colonnade::Security::AuthProvider.sign_jwt(future_claims, secret)
-      expect_raises(Colonnade::Security::AuthenticationError, /not yet valid/) do
+      future_jwt = QueryFlow::Security::AuthProvider.sign_jwt(future_claims, secret)
+      expect_raises(QueryFlow::Security::AuthenticationError, /not yet valid/) do
         auth.authenticate_jwt(future_jwt, now: now)
       end
 
       # Wrong issuer fails
       wrong_iss = valid_claims.merge({"iss" => JSON::Any.new("https://evil.example")})
-      expect_raises(Colonnade::Security::AuthenticationError, /issuer/) do
-        auth.authenticate_jwt(Colonnade::Security::AuthProvider.sign_jwt(wrong_iss, secret), now: now)
+      expect_raises(QueryFlow::Security::AuthenticationError, /issuer/) do
+        auth.authenticate_jwt(QueryFlow::Security::AuthProvider.sign_jwt(wrong_iss, secret), now: now)
       end
 
       # Wrong audience fails
       wrong_aud = valid_claims.merge({"aud" => JSON::Any.new("wrong-aud")})
-      expect_raises(Colonnade::Security::AuthenticationError, /audience/) do
-        auth.authenticate_jwt(Colonnade::Security::AuthProvider.sign_jwt(wrong_aud, secret), now: now)
+      expect_raises(QueryFlow::Security::AuthenticationError, /audience/) do
+        auth.authenticate_jwt(QueryFlow::Security::AuthProvider.sign_jwt(wrong_aud, secret), now: now)
       end
     end
   end
 
-  describe Colonnade::Security::QuotaEnforcer do
+  describe QueryFlow::Security::QuotaEnforcer do
     it "enforces ingest byte/event token buckets, active series cap, query concurrency, and memory/scan budgets" do
-      enforcer = Colonnade::Security::QuotaEnforcer.new(
-        Colonnade::Security::QuotaConfig.new(
+      enforcer = QueryFlow::Security::QuotaEnforcer.new(
+        QueryFlow::Security::QuotaConfig.new(
           ingest_bytes_per_sec: 1000_i64,
           ingest_events_per_sec: 10_i64,
           max_active_series: 2_i64,
@@ -158,7 +158,7 @@ describe Colonnade::Security do
       enforcer.check_ingest!("t1", bytes: 400_i64, events: 5_i64, now: t0)
 
       # Exceeds bytes/events bucket
-      err = expect_raises(Colonnade::Security::QuotaExceededError) do
+      err = expect_raises(QueryFlow::Security::QuotaExceededError) do
         enforcer.check_ingest!("t1", bytes: 500_i64, events: 1_i64, now: t0)
       end
       err.http_status_code.should eq(429)
@@ -170,14 +170,14 @@ describe Colonnade::Security do
       enforcer.check_series!("t1", 102_u64)
       enforcer.check_series!("t1", 101_u64) # existing series allowed
       enforcer.active_series_count("t1").should eq(2_i64)
-      expect_raises(Colonnade::Security::QuotaExceededError) do
+      expect_raises(QueryFlow::Security::QuotaExceededError) do
         enforcer.check_series!("t1", 103_u64)
       end
 
       # Query concurrency semaphore
       enforcer.with_query_slot("t1") do
         enforcer.active_queries("t1").should eq(1)
-        expect_raises(Colonnade::Security::QuotaExceededError) do
+        expect_raises(QueryFlow::Security::QuotaExceededError) do
           enforcer.acquire_query_slot!("t1")
         end
       end
@@ -185,25 +185,25 @@ describe Colonnade::Security do
 
       # Memory & scan-byte budgets
       enforcer.check_query_memory!("t1", 1024_i64)
-      expect_raises(Colonnade::Security::QuotaExceededError) { enforcer.check_query_memory!("t1", 2048_i64) }
+      expect_raises(QueryFlow::Security::QuotaExceededError) { enforcer.check_query_memory!("t1", 2048_i64) }
       enforcer.check_query_scan_bytes!("t1", 4096_i64)
-      expect_raises(Colonnade::Security::QuotaExceededError) { enforcer.check_query_scan_bytes!("t1", 8192_i64) }
+      expect_raises(QueryFlow::Security::QuotaExceededError) { enforcer.check_query_scan_bytes!("t1", 8192_i64) }
 
       # Combined enforce_query_budgets! helper
       enforcer.enforce_query_budgets!("t1", memory_bytes: 1024_i64, scan_bytes: 4096_i64)
-      mem_err = expect_raises(Colonnade::Security::QuotaExceededError) do
+      mem_err = expect_raises(QueryFlow::Security::QuotaExceededError) do
         enforcer.enforce_query_budgets!("t1", memory_bytes: 2048_i64, scan_bytes: 100_i64)
       end
       mem_err.resource.should eq("query_memory")
-      scan_err = expect_raises(Colonnade::Security::QuotaExceededError) do
+      scan_err = expect_raises(QueryFlow::Security::QuotaExceededError) do
         enforcer.enforce_query_budgets!("t1", memory_bytes: 100_i64, scan_bytes: 8192_i64)
       end
       scan_err.resource.should eq("query_scan_bytes")
     end
 
     it "scales global per-tenant rate and concurrency quotas by ceil(limit / cluster_node_count)" do
-      enforcer = Colonnade::Security::QuotaEnforcer.new(
-        Colonnade::Security::QuotaConfig.new(
+      enforcer = QueryFlow::Security::QuotaEnforcer.new(
+        QueryFlow::Security::QuotaConfig.new(
           ingest_bytes_per_sec: 1000_i64,
           ingest_events_per_sec: 10_i64,
           max_concurrent_queries: 5,
@@ -217,13 +217,13 @@ describe Colonnade::Security do
 
       t0 = Time.instant
       enforcer.check_ingest!("t1", bytes: 334_i64, events: 4_i64, now: t0)
-      err_bytes = expect_raises(Colonnade::Security::QuotaExceededError) do
+      err_bytes = expect_raises(QueryFlow::Security::QuotaExceededError) do
         enforcer.check_ingest!("t1", bytes: 1_i64, events: 0_i64, now: t0)
       end
       err_bytes.resource.should eq("ingest_bytes")
       err_bytes.limit.should eq(334_i64)
 
-      err_events = expect_raises(Colonnade::Security::QuotaExceededError) do
+      err_events = expect_raises(QueryFlow::Security::QuotaExceededError) do
         enforcer.check_ingest!("t1", bytes: 0_i64, events: 1_i64, now: t0)
       end
       err_events.resource.should eq("ingest_events")
@@ -233,7 +233,7 @@ describe Colonnade::Security do
       p1 = enforcer.acquire_query_slot!("t1")
       p2 = enforcer.acquire_query_slot!("t1")
       begin
-        q_err = expect_raises(Colonnade::Security::QuotaExceededError) do
+        q_err = expect_raises(QueryFlow::Security::QuotaExceededError) do
           enforcer.acquire_query_slot!("t1")
         end
         q_err.resource.should eq("query_concurrency")
@@ -254,9 +254,9 @@ describe Colonnade::Security do
     end
   end
 
-  describe Colonnade::Security::UsageMeter do
+  describe QueryFlow::Security::UsageMeter do
     it "records per-tenant atomic counters and exports Prometheus and JSON billing summaries" do
-      meter = Colonnade::Security::UsageMeter.new
+      meter = QueryFlow::Security::UsageMeter.new
       meter.record_ingest("acme", bytes: 1200_i64, spans: 10_i64, logs: 20_i64, datapoints: 30_i64, profiles: 2_i64)
       meter.set_stored_cold_bytes("acme", 500_000_i64)
       meter.record_query("acme", queried_bytes: 8192_i64)
@@ -273,9 +273,9 @@ describe Colonnade::Security do
       snap.query_count.should eq(2_i64)
 
       prom = meter.to_prometheus
-      prom.should contain(%(colonnade_tenant_ingested_bytes_total{tenant="acme"} 1200))
-      prom.should contain(%(colonnade_tenant_ingested_profiles_total{tenant="acme"} 2))
-      prom.should contain(%(colonnade_tenant_queries_total{tenant="acme"} 2))
+      prom.should contain(%(queryflow_tenant_ingested_bytes_total{tenant="acme"} 1200))
+      prom.should contain(%(queryflow_tenant_ingested_profiles_total{tenant="acme"} 2))
+      prom.should contain(%(queryflow_tenant_queries_total{tenant="acme"} 2))
 
       billing = JSON.parse(meter.to_billing_json)
       billing["tenant_count"].as_i.should eq(1)

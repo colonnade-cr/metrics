@@ -1,7 +1,7 @@
-require "colonnade-engine"
+require "queryflow-engine"
 require "./execution_metrics"
 
-module Colonnade
+module QueryFlow
   class Session
     # Yields every registered `{catalog_name, catalog_provider}` pair.
     def each_catalog(& : String, CatalogProvider ->) : Nil
@@ -148,7 +148,7 @@ module Colonnade
     # schema, and table registered in a `Session`.
     #
     # ```
-    # session = Colonnade::Session.new
+    # session = QueryFlow::Session.new
     # session.register_system_schema
     # batches = session.collect(session.sql("SELECT catalog_name, table_name FROM system.tables"))
     # batches.each(&.release)
