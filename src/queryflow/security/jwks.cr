@@ -17,20 +17,41 @@ module QueryFlow
       alias BIO = LibCrypto::Bio*
 
       # :nodoc:
-      {% if flag?(:linux) %}
-        @[Link("dl")]
-      {% end %}
-      lib LibDl
-        {% if flag?(:darwin) %}
-          RTLD_DEFAULT = Pointer(Void).new(0xfffffffffffffffe_u64)
-        {% else %}
-          RTLD_DEFAULT = Pointer(Void).null
+      {% if flag?(:win32) %}
+        @[Link("kernel32")]
+        lib LibWinDl
+          fun get_module_handle_a = GetModuleHandleA(module_name : UInt8*) : Void*
+          fun get_proc_address = GetProcAddress(module_handle : Void*, proc_name : UInt8*) : Void*
+        end
+      {% else %}
+        {% if flag?(:linux) %}
+          @[Link("dl")]
         {% end %}
-        fun dlsym(handle : Void*, symbol : LibC::Char*) : Void*
-      end
+        lib LibDl
+          {% if flag?(:darwin) %}
+            RTLD_DEFAULT = Pointer(Void).new(0xfffffffffffffffe_u64)
+          {% else %}
+            RTLD_DEFAULT = Pointer(Void).null
+          {% end %}
+          fun dlsym(handle : Void*, symbol : LibC::Char*) : Void*
+        end
+      {% end %}
 
       private def self.resolve(name : String) : Void*
-        ptr = LibDl.dlsym(LibDl::RTLD_DEFAULT, name)
+        ptr = Pointer(Void).null
+        {% if flag?(:win32) %}
+          {"libcrypto-3-x64.dll", "libcrypto-3.dll", "libcrypto-1_1-x64.dll", nil}.each do |dll|
+            mod = dll ? LibWinDl.get_module_handle_a(dll.to_unsafe) : LibWinDl.get_module_handle_a(Pointer(UInt8).null)
+            next if mod.null?
+            cand = LibWinDl.get_proc_address(mod, name.to_unsafe)
+            unless cand.null?
+              ptr = cand
+              break
+            end
+          end
+        {% else %}
+          ptr = LibDl.dlsym(LibDl::RTLD_DEFAULT, name)
+        {% end %}
         raise RuntimeError.new("OpenSSL symbol #{name} not found in linked libcrypto") if ptr.null?
         ptr
       end
@@ -374,7 +395,7 @@ module QueryFlow
                   end
 
         ptr = @spki_der.to_unsafe
-        pkey = LibCryptoJwks.d2i_pubkey(nil, pointerof(ptr), @spki_der.size.to_i64)
+        pkey = LibCryptoJwks.d2i_pubkey(nil, pointerof(ptr), LibC::Long.new(@spki_der.size))
         return false if pkey.null?
 
         ctx = LibCryptoJwks.evp_md_ctx_new
