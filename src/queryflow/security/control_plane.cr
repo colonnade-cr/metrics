@@ -9,6 +9,7 @@ require "./quota"
 require "./audit_log"
 
 module QueryFlow
+  # Persistent multi-tenant control-plane store, CAS backends, and managed API keys.
   module Security
     # Raised on invalid or conflicting control-plane operations (e.g., duplicate tenant,
     # missing tenant/key, or rotating an already-revoked key).
@@ -152,14 +153,17 @@ module QueryFlow
         end
       end
 
+      # Returns the sidecar file path storing the monotonically increasing CAS version.
       private def version_path : String
         "#{@path}.version"
       end
 
+      # Returns the lockfile path used for `flock` serialization across processes.
       private def lock_path : String
         "#{@path}.lock"
       end
 
+      # Reads the current version integer from `#version_path` (caller holds the file lock).
       private def read_version_unlocked : Int64
         if File.exists?(version_path)
           File.read(version_path).strip.to_i64? || 0_i64
@@ -168,6 +172,7 @@ module QueryFlow
         end
       end
 
+      # Executes the block while holding a shared or exclusive `flock` on `#lock_path`.
       private def with_file_lock(exclusive : Bool, &)
         dir = File.dirname(@path)
         FileUtils.mkdir_p(dir) unless dir.empty? || dir == "."
@@ -180,6 +185,7 @@ module QueryFlow
         end
       end
 
+      # Atomically writes `data` to `target_path` via a sibling temp file, `fsync`, and `File.rename`.
       private def atomic_write_file(target_path : String, data : Bytes) : Nil
         dir = File.dirname(target_path)
         FileUtils.mkdir_p(dir) unless dir.empty? || dir == "."
@@ -353,12 +359,17 @@ module QueryFlow
     private struct ControlPlaneState
       include JSON::Serializable
 
+      # Monotonic CAS version number of this persisted snapshot.
       getter version : Int64 = 0_i64
+      # UTC timestamp when this snapshot was persisted.
       @[JSON::Field(converter: QueryFlow::Security::AuditTimestampConverter)]
       getter updated_at : Time
+      # Map of `tenant_id` to `TenantRecord`.
       getter tenants : Hash(String, TenantRecord)
+      # Map of `key_id` to `ManagedApiKey`.
       getter api_keys : Hash(String, ManagedApiKey)
 
+      # Creates a serializable `ControlPlaneState` snapshot.
       def initialize(
         @tenants : Hash(String, TenantRecord),
         @api_keys : Hash(String, ManagedApiKey),
@@ -904,6 +915,8 @@ module QueryFlow
         end
       end
 
+      # Pushes active managed API keys and tenant quota overrides into runtime providers
+      # (caller must hold `@mutex` write lock).
       private def sync_to_runtime_unlocked!(now : Time) : Nil
         if auth = @auth_provider
           active_entries = [] of HashedApiKeyEntry
@@ -927,6 +940,7 @@ module QueryFlow
         end
       end
 
+      # Records a control-plane mutation in `@audit_log` when an audit log is attached.
       private def audit(
         action : String,
         actor : String,

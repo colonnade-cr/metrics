@@ -7,13 +7,19 @@ require "uri"
 require "queryflow-engine"
 
 module QueryFlow
+  # OIDC/JWKS asymmetric JWT (`RS256` / `ES256`) verification, ASN.1 DER encoding, and signing.
   module Security
     # :nodoc:
     module LibCryptoJwks
+      # :nodoc:
       alias EVP_PKEY = Void*
+      # :nodoc:
       alias EVP_PKEY_CTX = Void*
+      # :nodoc:
       alias EVP_MD = LibCrypto::EVP_MD
+      # :nodoc:
       alias EVP_MD_CTX = LibCrypto::EVP_MD_CTX
+      # :nodoc:
       alias BIO = LibCrypto::Bio*
 
       # :nodoc:
@@ -29,14 +35,17 @@ module QueryFlow
         {% end %}
         lib LibDl
           {% if flag?(:darwin) %}
+            # Default dynamic-linker handle on macOS (`RTLD_DEFAULT`).
             RTLD_DEFAULT = Pointer(Void).new(0xfffffffffffffffe_u64)
           {% else %}
+            # Default dynamic-linker handle on POSIX systems (`RTLD_DEFAULT`).
             RTLD_DEFAULT = Pointer(Void).null
           {% end %}
           fun dlsym(handle : Void*, symbol : LibC::Char*) : Void*
         end
       {% end %}
 
+      # :nodoc:
       private def self.resolve(name : String) : Void*
         ptr = Pointer(Void).null
         {% if flag?(:win32) %}
@@ -70,53 +79,64 @@ module QueryFlow
       @@fn_evp_digest_sign_update : Proc(EVP_MD_CTX, Void*, LibC::SizeT, LibC::Int)?
       @@fn_evp_digest_sign_final : Proc(EVP_MD_CTX, UInt8*, LibC::SizeT*, LibC::Int)?
 
+      # :nodoc:
       def self.bio_new_mem_buf(buf : Void*, len : LibC::Int) : BIO
         fn = @@fn_bio_new_mem_buf ||= Proc(Void*, LibC::Int, BIO).new(resolve("BIO_new_mem_buf"), Pointer(Void).null)
         fn.call(buf, len)
       end
 
+      # :nodoc:
       def self.bio_free(a : BIO) : LibC::Int
         fn = @@fn_bio_free ||= Proc(BIO, LibC::Int).new(resolve("BIO_free"), Pointer(Void).null)
         fn.call(a)
       end
 
+      # :nodoc:
       def self.d2i_pubkey(a : EVP_PKEY*?, pp : UInt8**, length : LibC::Long) : EVP_PKEY
         fn = @@fn_d2i_pubkey ||= Proc(EVP_PKEY*, UInt8**, LibC::Long, EVP_PKEY).new(resolve("d2i_PUBKEY"), Pointer(Void).null)
         fn.call(a || Pointer(EVP_PKEY).null, pp, length)
       end
 
+      # :nodoc:
       def self.i2d_pubkey(a : EVP_PKEY, pp : UInt8**?) : LibC::Int
         fn = @@fn_i2d_pubkey ||= Proc(EVP_PKEY, UInt8**, LibC::Int).new(resolve("i2d_PUBKEY"), Pointer(Void).null)
         fn.call(a, pp || Pointer(Pointer(UInt8)).null)
       end
 
+      # :nodoc:
       def self.pem_read_bio_pubkey(bp : BIO, x : EVP_PKEY*?, cb : Void*?, u : Void*?) : EVP_PKEY
         fn = @@fn_pem_read_bio_pubkey ||= Proc(BIO, EVP_PKEY*, Void*, Void*, EVP_PKEY).new(resolve("PEM_read_bio_PUBKEY"), Pointer(Void).null)
         fn.call(bp, x || Pointer(EVP_PKEY).null, cb || Pointer(Void).null, u || Pointer(Void).null)
       end
 
+      # :nodoc:
       def self.pem_read_bio_private_key(bp : BIO, x : EVP_PKEY*?, cb : Void*?, u : Void*?) : EVP_PKEY
         fn = @@fn_pem_read_bio_private_key ||= Proc(BIO, EVP_PKEY*, Void*, Void*, EVP_PKEY).new(resolve("PEM_read_bio_PrivateKey"), Pointer(Void).null)
         fn.call(bp, x || Pointer(EVP_PKEY).null, cb || Pointer(Void).null, u || Pointer(Void).null)
       end
 
+      # :nodoc:
       def self.evp_pkey_free(pkey : EVP_PKEY) : Void
         fn = @@fn_evp_pkey_free ||= Proc(EVP_PKEY, Void).new(resolve("EVP_PKEY_free"), Pointer(Void).null)
         fn.call(pkey)
       end
 
+      # :nodoc:
       def self.evp_md_ctx_new : EVP_MD_CTX
         LibCrypto.evp_md_ctx_new
       end
 
+      # :nodoc:
       def self.evp_md_ctx_free(ctx : EVP_MD_CTX) : Void
         LibCrypto.evp_md_ctx_free(ctx)
       end
 
+      # :nodoc:
       def self.evp_sha256 : EVP_MD
         LibCrypto.evp_sha256
       end
 
+      # :nodoc:
       def self.evp_digest_verify_init(
         ctx : EVP_MD_CTX,
         pctx : EVP_PKEY_CTX*?,
@@ -128,16 +148,19 @@ module QueryFlow
         fn.call(ctx, pctx || Pointer(EVP_PKEY_CTX).null, type, e || Pointer(Void).null, pkey)
       end
 
+      # :nodoc:
       def self.evp_digest_verify_update(ctx : EVP_MD_CTX, d : Void*, cnt : LibC::SizeT) : LibC::Int
         fn = @@fn_evp_digest_verify_update ||= Proc(EVP_MD_CTX, Void*, LibC::SizeT, LibC::Int).new(resolve("EVP_DigestVerifyUpdate"), Pointer(Void).null)
         fn.call(ctx, d, cnt)
       end
 
+      # :nodoc:
       def self.evp_digest_verify_final(ctx : EVP_MD_CTX, sig : UInt8*, siglen : LibC::SizeT) : LibC::Int
         fn = @@fn_evp_digest_verify_final ||= Proc(EVP_MD_CTX, UInt8*, LibC::SizeT, LibC::Int).new(resolve("EVP_DigestVerifyFinal"), Pointer(Void).null)
         fn.call(ctx, sig, siglen)
       end
 
+      # :nodoc:
       def self.evp_digest_sign_init(
         ctx : EVP_MD_CTX,
         pctx : EVP_PKEY_CTX*?,
@@ -149,11 +172,13 @@ module QueryFlow
         fn.call(ctx, pctx || Pointer(EVP_PKEY_CTX).null, type, e || Pointer(Void).null, pkey)
       end
 
+      # :nodoc:
       def self.evp_digest_sign_update(ctx : EVP_MD_CTX, d : Void*, cnt : LibC::SizeT) : LibC::Int
         fn = @@fn_evp_digest_sign_update ||= Proc(EVP_MD_CTX, Void*, LibC::SizeT, LibC::Int).new(resolve("EVP_DigestSignUpdate"), Pointer(Void).null)
         fn.call(ctx, d, cnt)
       end
 
+      # :nodoc:
       def self.evp_digest_sign_final(ctx : EVP_MD_CTX, sigret : UInt8*, siglen : LibC::SizeT*) : LibC::Int
         fn = @@fn_evp_digest_sign_final ||= Proc(EVP_MD_CTX, UInt8*, LibC::SizeT*, LibC::Int).new(resolve("EVP_DigestSignFinal"), Pointer(Void).null)
         fn.call(ctx, sigret, siglen)
@@ -311,6 +336,7 @@ module QueryFlow
         result
       end
 
+      # Normalizes an unsigned big-endian EC coordinate or signature component to exact `width` bytes.
       private def self.fixed_width_coord(raw : Bytes, width : Int32, name : String) : Bytes
         start = 0
         while start < raw.size && raw[start] == 0x00_u8
@@ -326,6 +352,7 @@ module QueryFlow
         result
       end
 
+      # Decodes a single DER Tag-Length-Value element starting at `pos`, returning `{tag, content, next_pos}`.
       private def self.read_tlv(data : Bytes, pos : Int32) : {UInt8, Bytes, Int32}
         raise ArgumentError.new("Truncated DER TLV") if pos + 2 > data.size
         tag = data[pos]
@@ -626,6 +653,7 @@ module QueryFlow
         raise ArgumentError.new("Invalid Base64URL encoding")
       end
 
+      # Returns static and cached remote keys matching `alg` (and `kid` when non-empty).
       private def filter_keys(alg : String, kid : String?) : Array(JwksKey)
         @mutex.read do
           all = @static_keys + @remote_keys
@@ -637,6 +665,7 @@ module QueryFlow
         end
       end
 
+      # Refreshes remote JWKS keys if `#jwks_url` is set and `#refresh_interval` has elapsed.
       private def maybe_refresh_ttl(now : Time) : Nil
         url = @jwks_url
         return unless url
@@ -657,6 +686,7 @@ module QueryFlow
         end
       end
 
+      # Attempts a rate-limited JWKS refresh triggered by an unrecognized `kid`.
       private def try_unknown_kid_refresh(now : Time) : Bool
         url = @jwks_url
         return false unless url
@@ -681,6 +711,7 @@ module QueryFlow
         end
       end
 
+      # Fetches the raw JWKS JSON document from `url` via the custom fetcher or `HTTP::Client`.
       private def fetch_url(url : String) : String
         if custom = @fetcher
           return custom.call(url)
@@ -728,6 +759,7 @@ module QueryFlow
         sign("ES256", claims, private_key_pem, kid: kid)
       end
 
+      # Builds and signs a compact JWS string for `alg` (`"RS256"` or `"ES256"`).
       private def self.sign(
         alg : String,
         claims : Hash(String, JSON::Any),
@@ -753,6 +785,7 @@ module QueryFlow
         "#{signing_input}.#{sig_b64}"
       end
 
+      # Signs `signing_input` with SHA-256 using the PEM-encoded private key via OpenSSL EVP.
       private def self.evp_sign_sha256(signing_input : String, private_key_pem : String) : Bytes
         pem_slice = private_key_pem.to_slice
         bio = LibCryptoJwks.bio_new_mem_buf(pem_slice.to_unsafe.as(Void*), pem_slice.size.to_i32)

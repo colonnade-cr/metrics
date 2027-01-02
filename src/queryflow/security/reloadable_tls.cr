@@ -4,6 +4,7 @@ require "socket"
 require "sync"
 
 module QueryFlow
+  # Zero-downtime TLS certificate hot-reload context and server wrappers.
   module Security
     # Thread-safe wrapper around `OpenSSL::SSL::Context::Server` supporting
     # zero-downtime certificate and private-key hot-reload from disk (e.g., via
@@ -245,6 +246,7 @@ module QueryFlow
         ctx
       end
 
+      # Builds an `OpenSSL::SSL::Context::Server` using `#alpn_protocols`.
       private def build_context : OpenSSL::SSL::Context::Server
         build_context_for(@alpn_protocols)
       end
@@ -340,6 +342,8 @@ module QueryFlow
         @wrapped.local_address
       end
 
+      # Wraps an accepted transport socket `io` in an `OpenSSL::SSL::Socket::Server`
+      # using the latest `#context`, closing `io` if the handshake setup fails.
       private def new_ssl_socket(io)
         OpenSSL::SSL::Socket::Server.new(io, context, sync_close: @sync_close, accept: @start_immediately)
       rescue ex

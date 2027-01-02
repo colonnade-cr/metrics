@@ -4,6 +4,7 @@ require "sync"
 require "queryflow-engine"
 
 module QueryFlow
+  # Per-tenant token-bucket rate limits, series cardinality caps, and query concurrency quotas.
   module Security
     # Structured quota violation error carrying `retry_after_seconds` so HTTP
     # servers can emit `429 Too Many Requests` + `Retry-After` and gRPC/Flight
@@ -149,6 +150,7 @@ module QueryFlow
         @tokens
       end
 
+      # Replenishes available tokens based on monotonic elapsed time since `@last_refill`.
       private def refill(now : Time::Instant) : Nil
         elapsed = now - @last_refill
         secs = elapsed.total_seconds
@@ -193,21 +195,31 @@ module QueryFlow
     # end
     # ```
     class QuotaEnforcer
+      # Mutable per-tenant runtime quota tracking state (token buckets, active series, and queries).
       private class TenantState
+        # Token bucket enforcing per-node ingest bytes/sec limits, or `nil` when unlimited.
         property bytes_bucket : TokenBucket?
+        # Token bucket enforcing per-node ingest events/sec limits, or `nil` when unlimited.
         property events_bucket : TokenBucket?
+        # Set of active metric series hashes tracked for cardinality enforcement.
         property active_series : Set(UInt64)
+        # Number of concurrently executing queries for this tenant.
         property active_queries : Int32
+        # Unscaled `QuotaConfig` currently applied to this tenant.
         property config : QuotaConfig
+        # Per-node effective ingest bytes/sec limit after cluster scaling.
         property effective_bytes_rate : Int64 = 0_i64
+        # Per-node effective ingest events/sec limit after cluster scaling.
         property effective_events_rate : Int64 = 0_i64
 
+        # Initializes `TenantState` for `config` scaled across `cluster_node_count` nodes.
         def initialize(@config : QuotaConfig, cluster_node_count : Int32 = 1)
           @active_series = Set(UInt64).new
           @active_queries = 0
           reconfigure(@config, cluster_node_count)
         end
 
+        # Rebuilds token buckets and effective rates for `new_cfg` and `cluster_node_count`.
         def reconfigure(new_cfg : QuotaConfig, cluster_node_count : Int32 = 1) : Nil
           @config = new_cfg
           @effective_bytes_rate = QuotaEnforcer.scale_limit(new_cfg.ingest_bytes_per_sec, cluster_node_count)
@@ -495,6 +507,7 @@ module QueryFlow
         @mutex.synchronize { @states.delete(tenant_id) }
       end
 
+      # Returns or lazily initializes the `TenantState` for `tenant_id` (caller holds `@mutex`).
       private def state_for_unlocked(tenant_id : String) : TenantState
         @states[tenant_id] ||= TenantState.new(@tenant_configs[tenant_id]? || @default_config, @cluster_node_count.get)
       end

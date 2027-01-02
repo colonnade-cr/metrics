@@ -3,6 +3,7 @@ require "sync"
 require "queryflow-engine"
 
 module QueryFlow
+  # Per-operator execution metrics, `EXPLAIN ANALYZE` instrumentation, and `QueryRegistry`.
   module Metrics
     # Formats a nanosecond duration into a concise human-readable string
     # (e.g., `420ns`, `12.50us`, `1.24ms`, `2.35s`).
@@ -402,6 +403,7 @@ module QueryFlow
         result
       end
 
+      # Returns the first non-empty line of `plan.describe` for inline metrics formatting.
       private def first_describe_line(plan : ExecutionPlan) : String
         raw = String.build { |io| plan.describe(io, 0) }
         raw.each_line do |line|
@@ -456,10 +458,14 @@ module QueryFlow
     # batches.each(&.release)
     # ```
     class QueryRegistry
+      # Ring-buffer entry pairing a `QueryRecord` with its per-operator `MetricsSnapshot`s.
       private struct Entry
+        # Summary metadata for the executed query.
         getter record : QueryRecord
+        # Flattened per-operator metrics snapshots captured for `#record`.
         getter snapshots : Array(MetricsSnapshot)
 
+        # Creates a ring-buffer `Entry` holding `record` and its operator `snapshots`.
         def initialize(@record : QueryRecord, @snapshots : Array(MetricsSnapshot))
         end
       end
@@ -533,20 +539,17 @@ module QueryFlow
         @mutex.synchronize { @entries.clear }
       end
 
-      # Executes `sql` against `session` through a recursively instrumented
-      # physical plan, records the `QueryRecord` and operator snapshots in this
-      # registry, and returns `{batches, explain_analyze_text, query_record}`.
-      #
-      # Caller owns the returned `RecordBatch`es and must `#release` them.
+      # Scoped block form of `#execute_with_metrics`: executes `sql` against
+      # `session` through a recursively instrumented physical plan, yields
+      # `(batches, explain_analyze_text, query_record)` to the block, and
+      # deterministically releases every batch when the block exits.
       #
       # ```
-      # batches, explain, rec = registry.execute_with_metrics(session, "SELECT 42 AS answer")
-      # puts "#{rec.query_id} (#{rec.state}) in #{QueryFlow::Metrics.format_duration(rec.duration_ns)}"
-      # batches.each(&.release)
+      # registry.execute_with_metrics(session, "SELECT 42 AS answer") do |batches, explain, rec|
+      #   puts "#{rec.query_id} (#{rec.state}): #{batches.sum(&.row_count)} rows"
+      #   puts explain
+      # end
       # ```
-      # Scoped block form of `#execute_with_metrics`: executes `sql`, yields
-      # `(batches, explain, record)` to the block, and deterministically releases
-      # every batch when the block exits.
       def execute_with_metrics(
         session : Session,
         sql : String,
@@ -561,6 +564,17 @@ module QueryFlow
         end
       end
 
+      # Executes `sql` against `session` through a recursively instrumented
+      # physical plan, records the `QueryRecord` and operator snapshots in this
+      # registry, and returns `{batches, explain_analyze_text, query_record}`.
+      #
+      # Caller owns the returned `RecordBatch`es and must `#release` them.
+      #
+      # ```
+      # batches, explain, rec = registry.execute_with_metrics(session, "SELECT 42 AS answer")
+      # puts "#{rec.query_id} (#{rec.state}) in #{QueryFlow::Metrics.format_duration(rec.duration_ns)}"
+      # batches.each(&.release)
+      # ```
       def execute_with_metrics(
         session : Session,
         sql : String,
