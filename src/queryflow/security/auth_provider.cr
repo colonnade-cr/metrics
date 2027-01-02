@@ -12,6 +12,7 @@ require "./tenant_context"
 require "./jwks"
 
 module QueryFlow
+  # Multi-tenant API key and JWT authentication and RBAC authorization.
   module Security
     # Raised when caller credentials are missing, malformed, expired, or invalid (HTTP 401).
     class AuthenticationError < QueryFlow::Error
@@ -189,11 +190,16 @@ module QueryFlow
       # Immutable box holding `JwtConfig` plus precomputed HMAC-SHA256 ipad/opad
       # midstates for lock-free, zero-allocation HS256 JWT verification.
       private class JwtConfigBox
+        # Underlying `JwtConfig` settings.
         getter config : JwtConfig
+        # Whether a non-empty HMAC-SHA256 shared secret is configured.
         getter? has_secret : Bool
+        # Precomputed HMAC-SHA256 inner pad (`key ^ 0x36`) midstate.
         getter inner_ctx : LibCrypto::MetricsSHA256Ctx
+        # Precomputed HMAC-SHA256 outer pad (`key ^ 0x5c`) midstate.
         getter outer_ctx : LibCrypto::MetricsSHA256Ctx
 
+        # Precomputes HMAC-SHA256 ipad/opad SHA-256 midstates for `config.secret`.
         def initialize(@config : JwtConfig)
           secret = @config.secret
           @has_secret = !secret.empty?
@@ -594,6 +600,7 @@ module QueryFlow
         parse_and_validate_claims_fallback(payload_slice, cfg, requested_tenant, now.to_unix)
       end
 
+      # Computes the maximum decoded byte length for a Base64URL string of `encoded_len` bytes.
       @[AlwaysInline]
       private def decoded_b64_max_size(encoded_len : Int32) : Int32
         ((encoded_len + 3) >> 2) * 3
@@ -653,6 +660,7 @@ module QueryFlow
         w
       end
 
+      # Advances `pos` past ASCII JSON whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`).
       @[AlwaysInline]
       private def skip_json_ws(ptr : Pointer(UInt8), pos : Int32, len : Int32) : Int32
         while pos < len
@@ -774,6 +782,7 @@ module QueryFlow
         end
       end
 
+      # Returns `true` if `ptr[start, len]` equals the UTF-8 bytes of `expected`.
       @[AlwaysInline]
       private def slice_eq_str?(ptr : Pointer(UInt8), start : Int32, len : Int32, expected : String) : Bool
         len == expected.bytesize && Slice.new(ptr + start, len) == expected.to_slice
@@ -896,6 +905,8 @@ module QueryFlow
         {kind, alg, kid_val}
       end
 
+      # Parses an unquoted integer JSON claim at `pos`, returning `{value, next_pos}`
+      # or `nil` for floats, scientific notation, or invalid numbers.
       @[AlwaysInline]
       private def parse_json_int64_claim(ptr : Pointer(UInt8), pos : Int32, len : Int32) : {Int64, Int32}?
         return nil unless pos < len
@@ -927,6 +938,7 @@ module QueryFlow
         {neg ? -val.to_i64 : val.to_i64, pos}
       end
 
+      # Allocates a `String` from `ptr[start, len]`, setting its char-size fast path for ASCII.
       @[AlwaysInline]
       private def slice_to_string_fast(ptr : Pointer(UInt8), start : Int32, len : Int32) : String
         non_ascii = false
@@ -944,6 +956,7 @@ module QueryFlow
         end
       end
 
+      # Trims leading and trailing ASCII whitespace from `ptr[start, len]` and returns a `String`.
       @[AlwaysInline]
       private def slice_to_stripped_string_fast(ptr : Pointer(UInt8), start : Int32, len : Int32) : String
         s = start
@@ -1005,6 +1018,7 @@ module QueryFlow
         end
       end
 
+      # Performs a case-insensitive ASCII equality check against lowercase `lower`.
       @[AlwaysInline]
       private def eq_ascii_ci?(ptr : Pointer(UInt8), start : Int32, lower : String) : Bool
         lptr = lower.to_unsafe
@@ -1303,6 +1317,7 @@ module QueryFlow
         )
       end
 
+      # Splits a whitespace- or comma-delimited scope byte slice and inserts each token into `scopes`.
       private def add_scopes_from_slice(scopes : Set(String), ptr : Pointer(UInt8), start : Int32, len : Int32) : Nil
         p = start
         end_pos = start + len
@@ -1324,6 +1339,8 @@ module QueryFlow
         end
       end
 
+      # Parses a JSON string array of scopes directly from `ptr` starting at `pos`,
+      # returning the index after `]` or `nil` if fallback parsing is required.
       private def parse_scopes_array_fast(scopes : Set(String), ptr : Pointer(UInt8), pos : Int32, len : Int32) : Int32?
         pos = skip_json_ws(ptr, pos + 1, len)
         return nil unless pos < len
@@ -1348,6 +1365,8 @@ module QueryFlow
         end
       end
 
+      # Full `JSON.parse` fallback for validating JWT claims when the streaming parser
+      # encounters escaped strings or non-integer numeric timestamps.
       private def parse_and_validate_claims_fallback(
         payload_bytes : Bytes,
         cfg : JwtConfig,
@@ -1483,6 +1502,7 @@ module QueryFlow
         ctx
       end
 
+      # Dispatches `token` to JWT or API-key authentication based on credential format and headers.
       private def authenticate_token(
         token : String,
         requested_tenant : String?,
@@ -1505,6 +1525,7 @@ module QueryFlow
         raise AuthenticationError.new("Invalid authentication credentials")
       end
 
+      # Extracts and trims `X-Scope-OrgID` or `X-Tenant-Id` from `headers`, or returns `nil`.
       private def extract_tenant_header(headers : HTTP::Headers) : String?
         raw = headers["X-Scope-OrgID"]? || headers["X-Tenant-Id"]?
         return nil unless raw
@@ -1512,6 +1533,8 @@ module QueryFlow
         trimmed.empty? ? nil : trimmed
       end
 
+      # Extracts `{credential, is_explicit_api_key}` from `Authorization` (`Bearer`, `ApiKey`, `Basic`)
+      # or `X-API-Key` HTTP headers.
       private def extract_http_credential(headers : HTTP::Headers) : {String?, Bool}
         if auth = headers["Authorization"]?
           trimmed = auth.strip
@@ -1541,6 +1564,8 @@ module QueryFlow
         {nil, false}
       end
 
+      # Validates and resolves an optional `requested_tenant` override against `base_tenant`,
+      # raising `AuthorizationError` unless `allow_override` is `true`.
       private def resolve_tenant_override(
         base_tenant : String,
         requested_tenant : String?,
@@ -1556,6 +1581,7 @@ module QueryFlow
         trimmed
       end
 
+      # Decodes a Base64URL string into raw `Bytes`, raising `AuthenticationError` on invalid input.
       private def decode_base64url(str : String) : Bytes
         padded = case str.bytesize % 4
                  when 2 then "#{str}=="
@@ -1568,6 +1594,7 @@ module QueryFlow
         raise AuthenticationError.new("Invalid Base64URL encoding in JWT")
       end
 
+      # Coerces a numeric or numeric-string JWT claim (`exp`/`nbf`) to `Int64`, or `nil`.
       private def parse_claim_int64(any : JSON::Any) : Int64?
         case raw = any.raw
         when Int64   then raw
@@ -1577,6 +1604,7 @@ module QueryFlow
         end
       end
 
+      # Parses a JWT roles claim (string array or whitespace/comma-delimited string) into a `Set(Role)`.
       private def parse_roles_claim(any : JSON::Any?) : Set(Role)
         roles = Set(Role).new
         return roles unless any
@@ -1602,6 +1630,7 @@ module QueryFlow
         roles
       end
 
+      # Parses a JWT scopes claim (string array or whitespace/comma-delimited string) into a `Set(String)`.
       private def parse_scopes_claim(any : JSON::Any?) : Set(String)
         scopes = Set(String).new
         return scopes unless any

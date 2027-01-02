@@ -2,6 +2,7 @@ require "json"
 require "sync"
 
 module QueryFlow
+  # Atomic per-tenant usage metering with Prometheus and JSON billing export.
   module Security
     # Immutable point-in-time billing & telemetry usage snapshot for one tenant.
     struct TenantUsageSnapshot
@@ -65,6 +66,7 @@ module QueryFlow
     # puts meter.to_prometheus
     # ```
     class UsageMeter
+      # Atomic per-tenant ingestion, cold-storage, and query-volume counters.
       private class TenantCounters
         @ingested_bytes = Atomic(Int64).new(0_i64)
         @ingested_spans = Atomic(Int64).new(0_i64)
@@ -75,6 +77,7 @@ module QueryFlow
         @queried_bytes = Atomic(Int64).new(0_i64)
         @query_count = Atomic(Int64).new(0_i64)
 
+        # Atomically increments positive ingest byte and signal counters.
         def add_ingest(
           bytes : Int64,
           spans : Int64,
@@ -89,19 +92,23 @@ module QueryFlow
           @ingested_profiles.add(profiles) if profiles > 0
         end
 
+        # Sets the cold storage byte gauge, clamping negative values to `0`.
         def set_stored_cold_bytes(bytes : Int64) : Nil
           @stored_cold_bytes.set(bytes < 0_i64 ? 0_i64 : bytes)
         end
 
+        # Adjusts the cold storage byte gauge by `delta`.
         def add_stored_cold_bytes(delta : Int64) : Nil
           @stored_cold_bytes.add(delta) if delta != 0
         end
 
+        # Atomically increments queried bytes and query count counters.
         def add_query(queried_bytes : Int64, count : Int64) : Nil
           @queried_bytes.add(queried_bytes) if queried_bytes > 0
           @query_count.add(count) if count > 0
         end
 
+        # Captures an immutable `TenantUsageSnapshot` of all current counters.
         def snapshot(tenant_id : String) : TenantUsageSnapshot
           TenantUsageSnapshot.new(
             tenant_id: tenant_id,
@@ -239,6 +246,7 @@ module QueryFlow
         end
       end
 
+      # Returns or lazily allocates `TenantCounters` for `tenant_id`.
       private def counters_for(tenant_id : String) : TenantCounters
         if existing = @mutex.read { @tenants[tenant_id]? }
           return existing
@@ -248,6 +256,7 @@ module QueryFlow
         end
       end
 
+      # Writes a single Prometheus metric family (`# HELP`, `# TYPE`, and per-tenant samples) to `io`.
       private def write_prom_metric(
         io : IO,
         name : String,

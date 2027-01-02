@@ -5,6 +5,7 @@ require "sync"
 require "queryflow-engine"
 
 module QueryFlow
+  # Continuous SQL recording rules, threshold/row-count alerting rules, silences, and sinks.
   module Rules
     # State machine for continuous alerting rules:
     # `Inactive -> Pending (waiting for `for_duration`) -> Firing -> Resolved`.
@@ -107,6 +108,7 @@ module QueryFlow
         end
       end
 
+      # Extracts a `Float64` from a numeric or numeric-string `JSON::Any`, or `nil` otherwise.
       private def extract_numeric(any : JSON::Any?) : Float64?
         return nil unless any
         case raw = any.raw
@@ -553,6 +555,8 @@ module QueryFlow
         @snapshot : Array(Arrow::RecordBatch)
         @transferred = Atomic(Bool).new(false)
 
+        # Wraps `snapshot` in a single-partition `Physical::MemorySourceExec` with optional
+        # `projection` and `fetch` limits.
         def initialize(
           full_schema : Arrow::Schema,
           @snapshot : Array(Arrow::RecordBatch),
@@ -562,30 +566,38 @@ module QueryFlow
           @inner = Physical::MemorySourceExec.new(full_schema, @snapshot, projection, fetch, partitions: 1)
         end
 
+        # Returns the projected output `Arrow::Schema` of the snapshot scan.
         def schema : Arrow::Schema
           @inner.schema
         end
 
+        # Returns the `Boundedness` of the underlying memory source.
         def boundedness : Boundedness
           @inner.boundedness
         end
 
+        # Returns single-partition `Partitioning::Unknown`.
         def output_partitioning : Partitioning
           Partitioning::Unknown.new(1)
         end
 
+        # Returns table statistics from the underlying memory source, if available.
         def statistics : TableStatistics?
           @inner.statistics
         end
 
+        # Returns the estimated row count from the underlying memory source, if available.
         def estimated_row_count : Int64?
           @inner.estimated_row_count
         end
 
+        # Always returns an empty array because this is a leaf scan operator.
         def children : Array(ExecutionPlan)
           [] of ExecutionPlan
         end
 
+        # Executes partition `0`, transferring ownership of the retained snapshot batches
+        # to a `RetainedSnapshotStream`.
         def execute(partition : Int32, context : TaskContext) : RecordBatchStream
           raise ArgumentError.new("RetainedSnapshotExec only has 1 partition, got #{partition}") unless partition == 0
           owned_snapshot = if @transferred.swap(true)
@@ -603,10 +615,12 @@ module QueryFlow
           end
         end
 
+        # Writes the underlying memory source description to `io`.
         def describe(io : IO, indent : Int32 = 0) : Nil
           @inner.describe(io, indent)
         end
 
+        # Releases any retained snapshot batches if `#execute` was never invoked.
         def finalize : Nil
           unless @transferred.swap(true)
             @snapshot.each(&.release)
@@ -615,18 +629,23 @@ module QueryFlow
         end
       end
 
+      # `RecordBatchStream` wrapper that deterministically releases retained snapshot
+      # batches when the underlying stream ends, raises, or is closed.
       private class RetainedSnapshotStream < RecordBatchStream
         @inner : RecordBatchStream
         @snapshot : Array(Arrow::RecordBatch)
         @closed = Atomic(Bool).new(false)
 
+        # Creates a `RetainedSnapshotStream` owning `snapshot` for the lifetime of `inner`.
         def initialize(@inner : RecordBatchStream, @snapshot : Array(Arrow::RecordBatch))
         end
 
+        # Returns the output `Arrow::Schema` of the wrapped stream.
         def schema : Arrow::Schema
           @inner.schema
         end
 
+        # Pulls the next `StreamMessage`, closing and releasing the snapshot on `EndOfStream` or error.
         def next_message : StreamMessage
           return EndOfStream.new if @closed.get
           msg = @inner.next_message
@@ -639,6 +658,7 @@ module QueryFlow
           raise ex
         end
 
+        # Idempotently closes the wrapped stream and releases all retained snapshot batches.
         def close : Nil
           return if @closed.swap(true)
           begin
@@ -1177,6 +1197,7 @@ module QueryFlow
         digest.final.hexstring
       end
 
+      # Returns `true` if any active silence for `tenant_id` matches `labels` at `at` (caller holds `@mutex`).
       private def silenced_unlocked?(tenant_id : String, labels : Hash(String, String), at : Time) : Bool
         @silences.each_value do |s|
           next unless s.tenant_id == tenant_id
@@ -1185,6 +1206,7 @@ module QueryFlow
         false
       end
 
+      # Builds the merged label map for an alert finding from `rule` defaults and `group_by_columns` in `row`.
       private def build_labels(rule : AlertRule, row : Hash(String, JSON::Any)?) : Hash(String, String)
         labels = rule.labels.dup
         labels["alertname"] ||= rule.name
@@ -1200,6 +1222,8 @@ module QueryFlow
         labels
       end
 
+      # Executes `sql` on `@session`, decodes all result rows into `JSON::Any` hashes,
+      # and deterministically releases the materialized `Arrow::RecordBatch`es.
       private def execute_sql_rows(sql : String) : Array(Hash(String, JSON::Any))
         batches = @session.collect(@session.sql(sql))
         rows = [] of Hash(String, JSON::Any)
@@ -1220,6 +1244,7 @@ module QueryFlow
         rows
       end
 
+      # Yields every logical row index in `batch`, honoring any active selection vector.
       private def each_logical_row(batch : Arrow::RecordBatch, & : Int32 ->) : Nil
         if sel = batch.selection
           sel_ptr = sel.indices_ptr
@@ -1229,6 +1254,7 @@ module QueryFlow
         end
       end
 
+      # Reads a single cell at row `r` from `col` and wraps it as a `JSON::Any`.
       private def read_cell(col : Arrow::ColumnArray, r : Int32) : JSON::Any
         return JSON::Any.new(nil) if col.null?(r)
         case col
@@ -1252,6 +1278,7 @@ module QueryFlow
         end
       end
 
+      # Converts a decoded `JSON::Any` cell value into a label string representation.
       private def json_any_to_string(any : JSON::Any) : String
         case raw = any.raw
         when String  then raw

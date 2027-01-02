@@ -2,6 +2,7 @@ require "queryflow-engine"
 require "./execution_metrics"
 
 module QueryFlow
+  # Catalog-enumeration helper on `QueryFlow::Session` for virtual `system` tables.
   class Session
     # Yields every registered `{catalog_name, catalog_provider}` pair.
     def each_catalog(& : String, CatalogProvider ->) : Nil
@@ -11,6 +12,7 @@ module QueryFlow
     end
   end
 
+  # Virtual `system.tables`, `system.queries`, and `system.metrics` introspection tables.
   module Metrics
     # Physical execution plan for virtual system tables.
     # Materializes a fresh `RecordBatch` on `context.memory_pool` during
@@ -75,7 +77,11 @@ module QueryFlow
         write_line(io, indent, parts.join(' '))
       end
 
+      # Single-batch `RecordBatchStream` that lazily materializes a virtual table
+      # snapshot on first pull, applies projection/fetch slicing, and emits a final
+      # `Watermark::MAX` before `EndOfStream`.
       private class VirtualTableStream < RecordBatchStream
+        # Projected output `Arrow::Schema` of this stream.
         getter schema : Arrow::Schema
         @projection : Array(Int32)?
         @fetch : Int64?
@@ -84,9 +90,13 @@ module QueryFlow
         @materialize : Proc(Arrow::MemoryPool, Arrow::RecordBatch?)
         @state = 0
 
+        # Creates a `VirtualTableStream` with the given output schema, projection, fetch limit,
+        # memory pool, cancellation token, and materialization callback.
         def initialize(@schema, @projection, @fetch, @pool, @cancellation, @materialize)
         end
 
+        # Advances the stream state machine: materializes and slices the batch on pull 0,
+        # emits `Watermark::MAX` on pull 1, and `EndOfStream` thereafter.
         def next_message : StreamMessage
           return EndOfStream.new if @state >= 2 || @cancellation.cancelled?
 
@@ -138,6 +148,7 @@ module QueryFlow
           end
         end
 
+        # Marks this stream closed so subsequent pulls return `EndOfStream`.
         def close : Nil
           @state = 3
         end

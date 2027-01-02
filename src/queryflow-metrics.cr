@@ -62,6 +62,7 @@ module QueryFlow
   module Rules
   end
 
+  # Metrics, `EXPLAIN ANALYZE`, and virtual `system` schema extensions on `QueryFlow::Session`.
   class Session
     # Registers the virtual `system` schema (`system.tables`, `system.queries`,
     # `system.metrics`) backed by `registry`.

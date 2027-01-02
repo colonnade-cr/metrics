@@ -6,6 +6,7 @@ require "sync"
 require "./fast_sha256"
 
 module QueryFlow
+  # Tamper-evident hash-chained security audit logging and durable JSONL sinks.
   module Security
     # JSON converter preserving UTC RFC3339 microsecond timestamps so
     # tamper-evident audit hashes verify identically before and after JSONL round-trips.
@@ -326,7 +327,9 @@ module QueryFlow
         true
       end
 
-      private HEX_LOWER  = "0123456789abcdef".to_slice
+      # Lowercase hexadecimal digit lookup table for fast SHA-256 hex encoding.
+      private HEX_LOWER = "0123456789abcdef".to_slice
+      # Two-digit decimal lookup table (`"00"`..`"99"`) for zero-allocation RFC 3339 formatting.
       private TWO_DIGITS = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899".to_slice
 
       # Stack-allocated buffered SHA-256 writer that streams canonical JSON directly into
@@ -336,6 +339,7 @@ module QueryFlow
         @buf : StaticArray(UInt8, 512)
         @pos : Int32
 
+        # Initializes a fresh stack-allocated SHA-256 hashing context and 512-byte buffer.
         def initialize
           @ctx = uninitialized LibCrypto::MetricsSHA256Ctx
           @buf = uninitialized UInt8[512]
@@ -343,6 +347,7 @@ module QueryFlow
           LibCrypto.metrics_sha256_init(pointerof(@ctx))
         end
 
+        # Flushes any buffered bytes into the OpenSSL SHA-256 context.
         @[AlwaysInline]
         def flush : Nil
           if @pos > 0
@@ -351,6 +356,7 @@ module QueryFlow
           end
         end
 
+        # Appends a single byte `b` to the buffer, flushing first if full.
         @[AlwaysInline]
         def write_byte(b : UInt8) : Nil
           flush if @pos == 512
@@ -358,6 +364,7 @@ module QueryFlow
           @pos += 1
         end
 
+        # Appends `len` bytes from `ptr` into the buffer or directly into the SHA-256 context.
         @[AlwaysInline]
         def write_bytes(ptr : Pointer(UInt8), len : Int32) : Nil
           return if len <= 0
@@ -375,11 +382,13 @@ module QueryFlow
           end
         end
 
+        # Writes the raw UTF-8 bytes of `str` without JSON escaping.
         @[AlwaysInline]
         def write_raw(str : String) : Nil
           write_bytes(str.to_unsafe, str.bytesize)
         end
 
+        # Formats `value` as base-10 ASCII digits directly into the buffer.
         def write_int64(value : Int64) : Nil
           if value == 0_i64
             write_byte('0'.ord.to_u8)
@@ -516,6 +525,7 @@ module QueryFlow
           end
         end
 
+        # Flushes remaining buffered bytes and finalizes the 32-byte SHA-256 digest.
         def final_digest : StaticArray(UInt8, 32)
           flush
           out_digest = uninitialized UInt8[32]
@@ -524,6 +534,7 @@ module QueryFlow
         end
       end
 
+      # Encodes a 32-byte SHA-256 `digest` as 64 lowercase ASCII hex bytes into `dest`.
       @[AlwaysInline]
       private def self.encode_hex_64(digest : StaticArray(UInt8, 32), dest : Pointer(UInt8)) : Nil
         hex_ptr = HEX_LOWER.to_unsafe
@@ -537,6 +548,7 @@ module QueryFlow
         end
       end
 
+      # Streams canonical JSON for an audit entry into `StackSha256Writer` and returns the raw 32-byte digest.
       private def self.compute_hash_digest(
         prev_hash : String,
         seq : Int64,
@@ -622,6 +634,7 @@ module QueryFlow
         end
       end
 
+      # Converts `ts` to UTC and truncates sub-microsecond nanoseconds for canonical hashing.
       private def truncate_to_micros(ts : Time) : Time
         ts_utc = ts.utc? ? ts : ts.to_utc
         rem = ts_utc.nanosecond % 1_000

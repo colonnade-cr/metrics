@@ -1,6 +1,7 @@
 require "set"
 
 module QueryFlow
+  # Multi-tenant RBAC roles and caller identity context.
   module Security
     # Role-based access control roles for QueryFlow multi-tenant endpoints.
     #
